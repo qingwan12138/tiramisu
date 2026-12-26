@@ -1,0 +1,233 @@
+// Compile from outside the source tree using only the public installation.
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <tiramisu/schedule/register_block.h>
+#include "shape.h"
+
+using namespace tiramisu;
+namespace sch = tiramisu::schedule;
+
+namespace {
+void check(bool ok, const std::string &why) {
+    if (!ok) throw std::runtime_error(why);
+}
+constexpr auto contract = sch::cell_contract::independent_dense_no_alias;
+}
+
+int main(int argc, char **argv) try {
+    if (argc != 2) return 2;
+    const std::string mode = argv[1];
+    init("checked_reduction");
+    auto *f = global::get_implicit_function();
+    auto target = spacemit_x100_target();
+    target.set_feature(Halide::Target::NoRuntime);
+    const auto relaxed = target;
+    target.set_feature(Halide::Target::StrictFloat);
+
+    var i("i", row_origin, row_origin + rows), j("j", col_origin, col_origin + cols);
+    var r("r", 0, rows), c("c", 0, cols), k("k", 0, depth);
+    input a("a", {r, k}, p_float32), b("b", {k, c}, p_float32);
+    input prior("prior", {i, j}, p_float32);
+    computation seed("seed", {i, j}, prior(i, j) * 0.5f);
+    buffer x("x", {rows, depth}, p_float32, a_input);
+    buffer y("y", {depth, cols}, p_float32, a_input);
+    buffer z("z", {rows, cols}, p_float32, a_output);
+    a.store_in(&x);
+    b.store_in(&y);
+    prior.store_in(&z, {i - row_origin, j - col_origin});
+    seed.store_in(&z, {i - row_origin, j - col_origin});
+    auto update = [&](expr row, expr col, expr step) {
+        return seed(row, col) + a(row - row_origin, step - step_origin) *
+               b(step - step_origin, col - col_origin) * 1.5f;
+    };
+
+    sch::stages keep;
+    sch::plan_options options;
+    options.mode = sch::policy::automatic;
+    options.row_min = row_origin;
+    options.col_min = col_origin;
+    // Deliberate fixture identities. No hardware measurement is implied.
+    options.identity = {"compiler-A", "compiler-revision-A", "halide-A", "llvm-A",
+                        "isl-A", "device-A", "scaled-product", "dense", 1};
+    auto analyze = [&](const sch::plan_options &o) {
+        return sch::analyze(seed, z, rows, cols, step_origin, depth, target, contract, update, o);
+    };
+    auto apply = [&](const sch::register_plan &p, const std::string &prefix) {
+        return sch::apply(keep, prefix, seed, z, rows, cols, step_origin, depth, target,
+                          contract, update, p);
+    };
+    auto unchanged = [&](const sch::register_plan &p, const char *why) {
+        check(p.state == sch::decision::unchanged && p.reason == why && keep.empty(),
+              std::string("Expected ") + why + ", got " + p.reason);
+    };
+
+    if (mode == "predicate") seed.add_predicate(i < expr(row_origin + rows - 1));
+    else if (mode == "multiple")
+        seed.add_definitions("{seed[ii,jj]: 20<=ii<22 and 5<=jj<44}", expr(0.0f), true, p_float32, f);
+    else if (mode == "tagged") seed.tag_unroll_level(0);
+    else if (mode == "overlap") seed.store_in(&z, {i - row_origin, expr(0)});
+    else if (mode == "reordered") seed.interchange(i, j);
+
+    auto *before = isl_map_copy(seed.get_schedule());
+    auto original = [&] {
+        check(keep.empty() && f->get_computation_by_name("candidate0").empty() &&
+              isl_map_is_equal(before, seed.get_schedule()) == isl_bool_true, "graph changed");
+    };
+    if (mode == "predicate") unchanged(analyze(options), "predicated-seed");
+    else if (mode == "multiple") unchanged(analyze(options), "multiple-definitions");
+    else if (mode == "tagged") unchanged(analyze(options), "existing-schedule-tag");
+    else if (mode == "overlap") unchanged(analyze(options), "non-dense-output-domain-or-map");
+    else if (mode == "reordered") unchanged(analyze(options), "transformed-seed");
+    else if (mode == "check" || mode == "emit") {
+        const auto checked = analyze(options);
+        check(checked.state == sch::decision::applied, "Expected a tile, got " + checked.reason);
+        check(checked.lanes == 8 && !checked.cache_hit && !checked.cache_key.empty(),
+              "Wrong width or cache state");
+        original();
+        const auto record = sch::cache_record(checked, "r4g2");
+        check(!record.empty() && sch::cache_record(checked, "r99g1").empty(), "cache candidates");
+        if (mode == "emit") {
+            std::ifstream file("offline.record", std::ios::binary);
+            options.cached_record.assign(std::istreambuf_iterator<char>(file), {});
+            const auto cached = analyze(options);
+            check(cached.cache_hit && cached.variant == "r4g2", "offline cache round trip");
+            check(apply(cached, "candidate") && !keep.empty(), "apply failed");
+            isl_map_free(before);
+            tiramisu::codegen({&x, &y, &z}, "checked_reduction.o", target);
+            std::cout << "PASS: installed generator " << cached.version << " " << cached.variant
+                      << " " << cached.assumptions << '\n';
+            return 0;
+        }
+
+        unchanged(analyze({}), "original-policy");
+        unchanged(sch::analyze(seed, z, rows, cols, step_origin, depth, relaxed, contract,
+                               update, options), "requires-strict-float");
+        unchanged(sch::analyze(seed, z, rows, cols, step_origin, depth, target,
+                               sch::cell_contract::unknown, update, options), "unknown-layout-or-alias");
+        const Halide::Target scalar(Halide::Target::Linux, Halide::Target::RISCV, 64);
+        unchanged(sch::analyze(seed, z, rows, cols, step_origin, depth, scalar,
+                               contract, update, options), "requires-rv64-linux-rvv");
+        auto bad = options;
+        bad.mode = sch::policy::explicit_tile;
+        bad.tile = {INT32_MAX, 2};
+        check(analyze(bad).state == sch::decision::invalid, "invalid tile");
+        bad.tile = {4, 2};
+        bad.resources.registers = 4;
+        unchanged(analyze(bad), "register-pressure");
+        bad.required = true;
+        check(analyze(bad).state == sch::decision::invalid, "required plan");
+        bad = options;
+        bad.row_min = INT32_MAX;
+        check(analyze(bad).state == sch::decision::invalid, "overflowing origin");
+        check(sch::analyze(seed, z, rows, cols, INT32_MAX, depth, target,
+                           contract, update, options).state == sch::decision::invalid, "K overflow");
+        auto reject = [&](auto value, const char *why) {
+            unchanged(sch::analyze(seed, z, rows, cols, step_origin, depth, target,
+                                   contract, value, options), why);
+            original();
+        };
+        reject([&](expr u, expr v, expr) { return seed(u, v - 1); }, "cross-cell-dependence");
+        reject([&](expr u, expr v, expr) { return prior(u - 1, v); }, "cross-cell-dependence");
+        reject([&](expr u, expr v, expr t) { return seed(u, v) + a(u, t); }, "out-of-bounds-read");
+        reject([&](expr u, expr v, expr t) { return seed(u, v) + a(u + INT32_MAX, t); },
+               "index-overflow");
+        reject([&](expr u, expr v, expr t) { return seed(u, v) + a(u * t, t); }, "non-affine-index");
+        reject([&](expr u, expr v, expr) { return seed(u, v) + prior(u, v); },
+               "expected-one-accumulator-read");
+        reject([&](expr u, expr v, expr) {
+            return seed(u, v) + a(expr(o_access, "lookup", {u}, p_int32), v);
+        }, "indirect-index");
+
+        auto forged = checked;
+        forged.tile.rows += 1;
+        check(!apply(forged, "candidate") && !apply(checked, "not valid"), "forged plan");
+        original();
+        auto alternative = [&](expr u, expr v, expr t) {
+            return prior(u, v) + b(t - step_origin, v - col_origin);
+        };
+        check(!sch::apply(keep, "candidate", seed, z, rows, cols, step_origin, depth, target,
+                          contract, alternative, checked), "changed expression");
+        original();
+
+        options.cached_record = record;
+        check(analyze(options).cache_hit, "cache lookup");
+        const auto shorter = sch::analyze(seed, z, rows, cols, step_origin, depth - 1,
+                                           target, contract, update, options);
+        check(shorter.state == sch::decision::applied && !shorter.cache_hit, "changed K extent");
+        auto miss = [&](const sch::plan_options &o) {
+            const auto result = analyze(o);
+            check(!result.cache_hit && result.variant == checked.variant, "stale cache reused");
+        };
+        for (auto member : {&sch::cache_identity::compiler, &sch::cache_identity::tiramisu,
+                            &sch::cache_identity::halide, &sch::cache_identity::llvm,
+                            &sch::cache_identity::isl, &sch::cache_identity::device,
+                            &sch::cache_identity::semantics, &sch::cache_identity::layout}) {
+            auto other = options;
+            other.identity.*member = "changed";
+            miss(other);
+            other.identity.*member = "";
+            miss(other);
+        }
+        auto other = options;
+        other.identity.threads = 2;
+        miss(other);
+        other = options;
+        other.resources.code_budget -= 1;
+        miss(other);
+        other = options;
+        for (const auto &bad_record : {record + "x", record.substr(1), "bad-" + record,
+                                       record.substr(0, record.size() - 1)}) {
+            other.cached_record = bad_record;
+            miss(other);
+        }
+        other.cached_record = record;
+        other.cached_record[other.cached_record.find("r4g2") + 3] = '4';
+        miss(other);
+        other.cached_record = record;
+        other.cached_record[0] = 'X';
+        miss(other);
+        other.cached_record = sch::cache_record(checked, "plain");
+        auto plain = analyze(other);
+        check(plain.cache_hit && plain.state == sch::decision::unchanged, "cached baseline");
+        check(!sch::analyze(seed, z, rows, cols, step_origin, depth, target, contract,
+                            alternative, options).cache_hit, "changed access or semantics");
+        auto changed_target = target;
+        changed_target.set_feature(Halide::Target::LargeBuffers);
+        check(!sch::analyze(seed, z, rows, cols, step_origin, depth, changed_target,
+                            contract, update, options).cache_hit, "changed target");
+        // A callback failure in the legacy path occurs after one stage and
+        // its tags have been inserted. No stage may survive that exception.
+        int calls = 0;
+        auto fail = [&](expr u, expr v, expr t) {
+            if (++calls == 2) throw std::runtime_error("injected");
+            return update(u + row_origin, v + col_origin, t);
+        };
+        try {
+            sch::register_block(keep, "candidate", seed, z, rows, cols, step_origin, depth,
+                                target, {4, 2}, contract, fail);
+            throw std::runtime_error("expected failure");
+        } catch (const std::runtime_error &e) {
+            check(std::string(e.what()) == "injected", e.what());
+        }
+        original();
+        check(apply(checked, "candidate"), "reusing a rolled-back stage name");
+        std::ofstream file("offline.record", std::ios::binary);
+        file << record;
+        file.close();
+        check(file.good(), "record write");
+        isl_map_free(before);
+        std::cout << "PASS: legality, stale plans, exception rollback and cache invalidation\n";
+        return 0;
+    } else return 2;
+    original();
+    isl_map_free(before);
+    std::cout << "PASS: unchanged graph for " << mode << '\n';
+    return 0;
+} catch (const Halide::Error &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+} catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

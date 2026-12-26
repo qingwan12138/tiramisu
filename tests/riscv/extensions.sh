@@ -46,6 +46,8 @@ rc=0
 for module; do
     case "$module" in
         legacy) build=(python3 -I -B "$src/coverage/legacy/run.py") ;;
+        matrix) build=(bash "$src/coverage/matrix/build.sh") ;;
+        planner|parallel) build=(bash "$src/$module/build.sh") ;;
         *) echo "Unknown module: $module" >&2; exit 2 ;;
     esac
     out=$stage/$module
@@ -65,6 +67,7 @@ for module; do
             find . -type f \( -name '*.csv' -o -name '*.log' -o -name '*.elf' \
                 -o -name '*.ir' -o -name '*.asm' -o -name '*.trace' -o -name '*.txt' \
                 -o -name '*.cpp' -o -name '*.json' -o -name '*.tsv' -o -name '*.o' \
+                -o -name '*.cmd' -o -name '*.exit' -o -name '*.inc' \
                 -o -name '*.h' -o -name '*.md' \) -print0 |
                 xargs -0 -r cp --parents -t "$stage/evidence/$module" --
         )

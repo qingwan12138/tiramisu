@@ -116,7 +116,7 @@ jobs:
       - name: Build and validate installed CPU applications
         if: matrix.profile == 'x100'
         shell: bash
-        run: bash tests/riscv/extensions.sh legacy
+        run: bash tests/riscv/extensions.sh planner matrix parallel legacy
       - name: Save versioned CPU kits and diagnostic logs
         if: always() && matrix.profile == 'x100'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

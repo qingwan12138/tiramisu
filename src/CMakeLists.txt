@@ -24,12 +24,17 @@ ${CMAKE_SOURCE_DIR}/include/tiramisu/externs.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/macros.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/mpi_comm.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/riscv_runtime.h
+${CMAKE_SOURCE_DIR}/include/tiramisu/riscv_parallel.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/type.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/utils.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/tiramisu.h
 )
 
 add_library(tiramisu SHARED ${SOURCES})
+install(FILES
+  ${CMAKE_SOURCE_DIR}/include/tiramisu/schedule/register_block.h
+  ${CMAKE_SOURCE_DIR}/include/tiramisu/schedule/register_plan.h
+  DESTINATION include/tiramisu/schedule)
 if (Halide_VERSION_MAJOR EQUAL 14)
   target_compile_definitions(tiramisu PRIVATE TIRAMISU_HALIDE_14)
 endif()

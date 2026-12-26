@@ -67,6 +67,8 @@ python3 -I "$src/report-block.py" --self-test
     -ltiramisu -lHalide -lisl -pthread -ldl -o generator
 cp inner/{build-info.txt,gemm_plain_scalar.o,HalideBuffer.h,HalideRuntime.h,riscv_runtime.h,LICENSE,Halide-LICENSE.txt} package/
 cp "$src"/{block_generator.cpp,register_block.h,block_compare.cpp,report-block.py,check-block-code.py,block-aot.sh} package/
+mkdir -p package/tiramisu/schedule
+cp "$host"/include/tiramisu/schedule/{register_block.h,register_plan.h} package/tiramisu/schedule/
 cd package
 objects=()
 generate() {
@@ -113,6 +115,7 @@ python3 -I "$src/check-block-code.py" ../symbols.txt ../translated.log "${object
 riscv64-linux-gnu-readelf -hA block_compare >> build-info.txt
 echo "Source revision $commit" >> build-info.txt
 files=(block_compare build-info.txt block_generator.cpp register_block.h block_compare.cpp
+       tiramisu/schedule/register_block.h tiramisu/schedule/register_plan.h
        report-block.py check-block-code.py block-aot.sh gemm_plain_scalar.o
        HalideBuffer.h HalideRuntime.h riscv_runtime.h LICENSE Halide-LICENSE.txt)
 for object in "${objects[@]}"; do

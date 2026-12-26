@@ -1,0 +1,537 @@
+#pragma once
+
+#include <tiramisu/schedule/register_plan.h>
+#include <tiramisu/tiramisu.h>
+#include <isl/val.h>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+namespace tiramisu {
+namespace schedule {
+
+using stages = std::vector<std::unique_ptr<computation>>;
+
+// A choice is a description, not authority to rewrite the graph. apply()
+// rechecks it against the current bindings, target and update expression.
+struct register_plan : plan_result {
+    plan_options options;
+    std::string signature;
+};
+
+namespace register_detail {
+
+inline bool valid_prefix(const std::string &s) {
+    auto letter = [](char c) { return ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z'); };
+    if (s.empty() || !letter(s.front())) return false;
+    for (char c : s)
+        if (!letter(c) && !(c >= '0' && c <= '9') && c != '_') return false;
+    return true;
+}
+
+inline bool vector_target(const Halide::Target &target) {
+    return supports_riscv_cpu_target(target) && target.has_feature(Halide::Target::RVV);
+}
+
+inline bool extent(const expr &e, int &n) {
+    if (!e.is_integer()) return false;
+    if (e.get_data_type() == p_uint64 && e.get_uint64_value() > INT32_MAX) return false;
+    const auto value = e.get_int_val();
+    if (value < 1 || value > INT32_MAX) return false;
+    n = static_cast<int>(value);
+    return true;
+}
+
+inline bool shape(const buffer &b, int &rows, int &cols) {
+    return b.get_n_dims() == 2 && extent(b.get_dim_sizes()[0], rows) &&
+           extent(b.get_dim_sizes()[1], cols) && fits_buffer(rows, cols);
+}
+
+inline void field(std::string &s, const std::string &v) {
+    s += std::to_string(v.size()) + "#" + v;
+}
+
+inline std::string key(const register_plan &p) {
+    const auto &id = p.options.identity;
+    if (id.threads < 1) return {};
+    std::string result;
+    for (const auto *part : {&id.compiler, &id.tiramisu, &id.halide, &id.llvm, &id.isl,
+                             &id.device, &id.semantics, &id.layout}) {
+        if (part->empty() || part->find_first_not_of(" \t\r\n") == std::string::npos)
+            return {};
+        field(result, *part);
+    }
+    field(result, std::to_string(id.threads));
+    field(result, p.signature);
+    return result;
+}
+
+// Plain expression placeholders do not enter var's global declaration table.
+struct index_symbol : expr {
+    explicit index_symbol(const char *id) : expr(int32_t(0)) {
+        name = id;
+        etype = e_var;
+    }
+};
+
+struct range {
+    int64_t lo, hi;
+    unsigned axes;
+};
+
+struct access_analysis {
+    const computation &seed;
+    const buffer &out;
+    int rows, cols, first, count, row_min, col_min;
+    std::string names[3];
+    int output_reads = 0;
+    int input_reads = 0;
+    tile_resources resources;
+    std::string signature;
+    bool inspecting_seed = true;
+
+    // Every intermediate must fit the signed loop index. Restrict products
+    // to an integer constant times an affine expression.
+    const char *bound(const expr &e, range &v) {
+        if (e.get_data_type() != p_int32) return "index-type";
+        if (e.is_integer()) {
+            v = {e.get_int_val(), e.get_int_val(), 0};
+        } else if (e.get_expr_type() == e_var) {
+            const int origins[] = {row_min, col_min, first};
+            const int sizes[] = {rows, cols, count};
+            for (int d = 0; d < (inspecting_seed ? 2 : 3); ++d) {
+                if (names[d] == e.get_name()) {
+                    v = {origins[d], int64_t(origins[d]) + sizes[d] - 1, 1u << d};
+                    return nullptr;
+                }
+            }
+            return "symbolic-index";
+        } else if (e.get_expr_type() == e_op && e.get_n_arg() == 2) {
+            range a{}, b{};
+            if (auto error = bound(e.get_operand(0), a)) return error;
+            if (auto error = bound(e.get_operand(1), b)) return error;
+            if (e.get_op_type() == o_add)
+                v = {a.lo + b.lo, a.hi + b.hi, a.axes | b.axes};
+            else if (e.get_op_type() == o_sub)
+                v = {a.lo - b.hi, a.hi - b.lo, a.axes | b.axes};
+            else if (e.get_op_type() == o_mul && (!a.axes || !b.axes)) {
+                if (b.axes) std::swap(a, b);
+                v = {a.lo * b.lo, a.hi * b.lo, a.axes};
+                if (v.lo > v.hi) std::swap(v.lo, v.hi);
+            } else return "non-affine-index";
+            if (v.lo < INT32_MIN || v.hi > INT32_MAX) return "index-overflow";
+        } else return "indirect-index";
+        return nullptr;
+    }
+};
+
+inline bool same_cell(const expr &a, const expr &b, const access_analysis &s) {
+    return a.get_expr_type() == e_var && a.get_name() == s.names[0] &&
+           b.get_expr_type() == e_var && b.get_name() == s.names[1];
+}
+
+// Compare the actual ISL domain and storage map, including nonzero origins,
+// with one complete rectangular box translated to dense buffer coordinates.
+inline bool dense_box(const computation &c, isl_map *access, int rows, int cols, int i, int j) {
+    auto *domain = c.get_iteration_domain();
+    if (isl_set_dim(domain, isl_dim_param) != 0 || isl_set_dim(domain, isl_dim_set) != 2 ||
+        isl_map_dim(access, isl_dim_param) != 0) return false;
+    const auto ri = std::to_string(i), cj = std::to_string(j);
+    const std::string box = "{ [x,y] : " + ri + " <= x < " + std::to_string(int64_t(i) + rows) +
+                            " and " + cj + " <= y < " + std::to_string(int64_t(j) + cols) + " }";
+    auto *ctx = isl_set_get_ctx(domain);
+    auto *expected = isl_set_read_from_str(ctx, box.c_str());
+    expected = isl_set_set_tuple_name(expected, c.get_name().c_str());
+    const bool complete = isl_set_is_equal(expected, domain) == isl_bool_true;
+    isl_set_free(expected);
+    if (!complete) return false;
+    const std::string relation = "{ [x,y] -> [x - (" + ri + "), y - (" + cj + ")] }";
+    auto *identity = isl_map_read_from_str(ctx, relation.c_str());
+    identity = isl_map_set_tuple_name(identity, isl_dim_in, c.get_name().c_str());
+    identity = isl_map_set_tuple_name(identity, isl_dim_out, isl_map_get_tuple_name(access, isl_dim_out));
+    identity = isl_map_intersect_domain(identity, isl_set_copy(domain));
+    auto *actual = isl_map_intersect_domain(isl_map_copy(access), isl_set_copy(domain));
+    const bool exact = isl_map_is_equal(actual, identity) == isl_bool_true;
+    isl_map_free(actual);
+    isl_map_free(identity);
+    return exact;
+}
+
+}  // namespace register_detail
+
+// Keep the subset of graph internals used for inspection in one place.
+// The only mutating member is the exception boundary around construction.
+struct graph_reader {
+    static const buffer *binding(const computation &c) {
+        auto *access = c.get_access_relation();
+        if (!access || !isl_map_get_tuple_name(access, isl_dim_out)) return nullptr;
+        const auto &buffers = c.get_function()->get_buffers();
+        const auto at = buffers.find(isl_map_get_tuple_name(access, isl_dim_out));
+        return at == buffers.end() ? nullptr : at->second;
+    }
+
+    static const char *check_seed(computation &seed, const buffer &out,
+                                  register_detail::access_analysis &s) {
+        using namespace register_detail;
+        auto *f = global::get_implicit_function();
+        if (!f || !seed.get_schedule() || f != seed.get_function() ||
+            !seed.should_schedule_this_computation() || seed.is_inline_computation() ||
+            f->use_low_level_scheduling_commands) return "unsupported-schedule";
+        if (seed.has_multiple_definitions()) return "multiple-definitions";
+        if (seed.get_predicate().is_defined()) return "predicated-seed";
+        if (seed.get_data_type() != p_float32 || out.get_elements_type() != p_float32)
+            return "non-fp32-output";
+        if (!seed.get_associated_let_stmts().empty()) return "indirect-seed";
+        if (out.get_argument_type() != a_output || binding(seed) != &out)
+            return "missing-output-binding";
+        int rows, cols;
+        if (!shape(out, rows, cols)) return "symbolic-or-unsupported-output";
+        if (s.rows != rows || s.cols != cols) return "output-shape";
+        if (!dense_box(seed, seed.get_access_relation(), rows, cols, s.row_min, s.col_min))
+            return "non-dense-output-domain-or-map";
+        for (auto *c : f->get_computations())
+            if (c != &seed && c->should_schedule_this_computation()) return "other-writer";
+        const auto &name = seed.get_name();
+        for (int d = 0; d < seed.get_loop_levels_number(); ++d) {
+            if (f->should_vectorize(name, d) || f->should_parallelize(name, d) ||
+                f->should_unroll(name, d) || f->should_distribute(name, d) ||
+                f->should_map_to_gpu_block(name, d) || f->should_map_to_gpu_thread(name, d))
+                return "existing-schedule-tag";
+        }
+        auto *identity = seed.gen_identity_schedule_for_iteration_domain();
+        const bool original = isl_map_is_equal(seed.get_schedule(), identity) == isl_bool_true;
+        isl_map_free(identity);
+        if (!original) return "transformed-seed";
+        for (int d = 0; d < 2; ++d) {
+            auto *axis = isl_set_get_dim_name(seed.get_iteration_domain(), isl_dim_set, d);
+            if (!axis) return "unnamed-seed-axis";
+            s.names[d] = axis;
+        }
+        return nullptr;
+    }
+
+    static const char *inspect(const expr &e, register_detail::access_analysis &s) {
+        using namespace register_detail;
+        if (!e.is_defined() || e.get_data_type() != p_float32) return "non-fp32-expression";
+        // Preserve binary32 constant bits (including signed zero) in the key.
+        if (e.get_expr_type() == e_val) {
+            const float v = e.get_float32_value();
+            uint32_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            field(s.signature, "constant" + std::to_string(bits));
+            return nullptr;
+        }
+        if (e.get_expr_type() != e_op) return "unbound-value";
+        const auto op = e.get_op_type();
+        field(s.signature, "op" + std::to_string(op));
+        if (op != o_access) {
+            if (op == o_cond || op == o_select) return "conditional-update";
+            if ((op != o_add && op != o_sub && op != o_mul && op != o_min && op != o_max) ||
+                e.get_n_arg() != 2) return "unsupported-operation";
+            if (auto error = inspect(e.get_operand(0), s)) return error;
+            return inspect(e.get_operand(1), s);
+        }
+        auto defs = s.seed.get_function()->get_computation_by_name(e.get_name());
+        if (defs.size() != 1 || defs.front()->has_multiple_definitions()) return "ambiguous-load";
+        auto &src = *defs.front();
+        if (src.get_predicate().is_defined() || src.is_inline_computation())
+            return "predicated-or-inline-load";
+        const auto *b = binding(src);
+        if (!b || !src.get_associated_let_stmts().empty()) return "unresolved-load";
+        if (src.get_data_type() != p_float32 || b->get_elements_type() != p_float32)
+            return "non-fp32-input";
+        const auto &a = e.get_access();
+        if (a.size() != 2) return "unsupported-rank";
+        field(s.signature, src.get_name());
+        field(s.signature, b->get_name());
+        if (b == &s.out) {
+            if (&src == &s.seed && s.inspecting_seed) return "cyclic-seed";
+            if (!same_cell(a[0], a[1], s)) return "cross-cell-dependence";
+            if (&src != &s.seed && (src.should_schedule_this_computation() ||
+                !dense_box(src, src.get_access_relation(), s.rows, s.cols, s.row_min, s.col_min)))
+                return "overlapping-output-access";
+            ++s.output_reads;
+            return nullptr;
+        }
+        if (src.should_schedule_this_computation() || b->get_argument_type() != a_input)
+            return "mutable-input";
+        int rows, cols;
+        if (!shape(*b, rows, cols)) return "symbolic-or-oversized-input";
+        if (!dense_box(src, src.get_access_relation(), rows, cols, 0, 0))
+            return "non-dense-input";
+        range r{}, c{};
+        if (auto error = s.bound(a[0], r)) return error;
+        if (auto error = s.bound(a[1], c)) return error;
+        if (r.lo < 0 || c.lo < 0 || r.hi >= rows || c.hi >= cols) return "out-of-bounds-read";
+        field(s.signature, std::to_string(rows));
+        field(s.signature, std::to_string(cols));
+        field(s.signature, a[0].to_str());
+        field(s.signature, a[1].to_str());
+        if (!s.inspecting_seed) {
+            if (++s.input_reads > 32) return "too-many-inputs";
+            const unsigned varying = r.axes | c.axes;
+            if ((varying & 3) == 3) ++s.resources.cell_reads;
+            else if (varying & 2) ++s.resources.column_reads;
+            else ++s.resources.row_reads;
+        }
+        return nullptr;
+    }
+
+    static bool exact_axes(computation &stage, const std::vector<var> &axes) {
+        if (stage.get_loop_levels_number() != static_cast<int>(axes.size())) return false;
+        auto *schedule = stage.get_schedule();
+        auto *domain = isl_set_apply(isl_set_copy(stage.get_iteration_domain()), isl_map_copy(schedule));
+        if (isl_set_is_box(domain) != isl_bool_true || isl_set_is_empty(domain) != isl_bool_false) {
+            isl_set_free(domain);
+            return false;
+        }
+        auto *first = isl_set_lexmin(isl_set_copy(domain));
+        auto *last = isl_set_lexmax(domain);
+        bool valid = true;
+        for (int d = 0; d < static_cast<int>(axes.size()) && valid; ++d) {
+            auto axis = axes[d];
+            const int level = loop_level_into_dynamic_dimension(d);
+            const auto *name = isl_map_get_dim_name(schedule, isl_dim_out, level);
+            auto *lo = isl_set_plain_get_val_if_fixed(first, isl_dim_set, level);
+            auto *hi = isl_set_plain_get_val_if_fixed(last, isl_dim_set, level);
+            valid = name && axis.get_name() == name && isl_val_is_int(lo) == isl_bool_true &&
+                    isl_val_is_int(hi) == isl_bool_true &&
+                    isl_val_cmp_si(lo, axis.get_lower().get_int_val()) == 0 &&
+                    isl_val_cmp_si(hi, axis.get_upper().get_int_val() - 1) == 0;
+            isl_val_free(lo);
+            isl_val_free(hi);
+        }
+        isl_set_free(first);
+        isl_set_free(last);
+        return valid;
+    }
+
+    // New, uniquely named stages only append to the body and tag lists.
+    // Preserve graph edges, implicit buffers and start nodes on exceptions.
+    // Fatal compiler diagnostics still require an isolated generator process.
+    template<class Build>
+    static void construct(stages &keep, function &f, Build build) {
+        const auto size = keep.size(), body = f.body.size();
+        const auto vectors = f.vector_dimensions.size(), unrolls = f.unroll_dimensions.size();
+        auto starts = f.starting_computations;
+        auto forward = f.sched_graph;
+        auto reverse = f.sched_graph_reversed;
+        auto buffers = f.buffers_list;
+        try {
+            build();
+        } catch (...) {
+            f.body.resize(body);
+            f.vector_dimensions.resize(vectors);
+            f.unroll_dimensions.resize(unrolls);
+            f.starting_computations.swap(starts);
+            f.sched_graph.swap(forward);
+            f.sched_graph_reversed.swap(reverse);
+            f.buffers_list.swap(buffers);
+            keep.resize(size);
+            throw;
+        }
+    }
+};
+
+namespace register_detail {
+
+template<class Update>
+register_plan inspect_problem(computation &seed, buffer &out, int rows, int cols, int first, int count,
+                              const Halide::Target &target, cell_contract contract,
+                              Update &update, const plan_options &options, expr *frozen) {
+    register_plan p;
+    p.options = options;
+    auto stop = [&](const char *reason, bool invalid = false) {
+        p.state = invalid || options.required ? decision::invalid : decision::unchanged;
+        p.reason = reason;
+        return p;
+    };
+    if (rows < 0 || cols < 0 || first < 0 || count < 0) return stop("negative-extent-or-origin", true);
+    if (int64_t(first) + count > INT32_MAX || int64_t(options.row_min) + rows > INT32_MAX ||
+        int64_t(options.col_min) + cols > INT32_MAX ||
+        (rows && cols && !fits_buffer(rows, cols))) return stop("index-overflow", true);
+    if (options.mode == policy::original) return stop("original-policy");
+    if (options.mode != policy::automatic && options.mode != policy::explicit_tile)
+        return stop("invalid-policy", true);
+    if (options.mode == policy::explicit_tile && !valid_tile(options.tile))
+        return stop("invalid-tile", true);
+    if (!valid_resources(options.resources)) return stop("invalid-resources", true);
+    if (!rows || !cols) return stop("empty-output");
+    if (count < 2) return stop("short-reduction");
+    if (!vector_target(target)) return stop("requires-rv64-linux-rvv");
+    // Loop order alone does not forbid reassociation in a scalar tail.
+    if (!target.has_feature(Halide::Target::StrictFloat)) return stop("requires-strict-float");
+    const int lanes = target.natural_vector_size<float>();
+    p.lanes = lanes;
+    if (lanes < 2 || lanes > 256 || (lanes & (lanes - 1))) return stop("unsupported-width");
+    if (cols < lanes) return stop("short-columns");
+    if (contract != cell_contract::independent_dense_no_alias) return stop("unknown-layout-or-alias");
+    if (global::get_loop_iterator_data_type() != p_int32) return stop("index-type");
+    access_analysis s{seed, out, rows, cols, first, count, options.row_min, options.col_min,
+                      {}, 0, 0, options.resources, {}, true};
+    s.resources.row_reads = s.resources.column_reads = s.resources.cell_reads = 0;
+    if (auto error = graph_reader::check_seed(seed, out, s)) return stop(error);
+    field(s.signature, "f32-input-accumulator-output/dense-row-major/ordered-k");
+    field(s.signature, target.to_string());
+    for (int v : {rows, cols, first, count, options.row_min, options.col_min, lanes,
+                  s.resources.lmul, s.resources.registers, s.resources.code_budget})
+        field(s.signature, std::to_string(v));
+    if (auto error = graph_reader::inspect(seed.get_expr(), s)) return stop(error);
+    if (s.output_reads > 1) return stop("multiple-seed-reads");
+    s.inspecting_seed = false;
+    s.output_reads = 0;
+    const index_symbol i("tiramisuRow"), j("tiramisuColumn"), k("tiramisuStep");
+    s.names[0] = i.get_name();
+    s.names[1] = j.get_name();
+    s.names[2] = k.get_name();
+    const expr value = update(expr(i), expr(j), expr(k));
+    if (auto error = graph_reader::inspect(value, s)) return stop(error);
+    if (s.output_reads != 1) return stop("expected-one-accumulator-read");
+    if (frozen) *frozen = value;
+    p.signature = std::move(s.signature);
+    if (options.mode == policy::explicit_tile) {
+        auto candidate = estimate(rows, cols, count, lanes, options.tile, s.resources);
+        p.candidates.push_back(candidate);
+        if (!candidate.rejected.empty()) return stop(candidate.rejected.c_str());
+        select(p, candidate, "explicit-tile");
+    } else {
+        static_cast<plan_result &>(p) = rank_tiles(rows, cols, count, lanes, s.resources);
+        p.cache_key = key(p);
+        if (!p.cache_key.empty() && !options.cached_record.empty()) {
+            for (const auto &e : p.candidates) {
+                if (e.rejected.empty() && cache_record(p, e.variant) == options.cached_record) {
+                    select(p, e, "offline-choice");
+                    p.cache_hit = true;
+                    break;
+                }
+            }
+        }
+        if (options.required && p.state == decision::unchanged) p.state = decision::invalid;
+    }
+    p.assumptions = "checked: dense maps, bounded affine reads, one self-update, ordered K; "
+                    "caller: pure callback, dense runtime strides, no input/output alias";
+    return p;
+}
+
+// Use the expression that passed analysis. Do not call user code again while
+// materializing the rectangles.
+inline expr instantiate(const expr &e, const expr &i, const expr &j, const expr &k) {
+    if (e.get_expr_type() == e_var) {
+        if (e.get_name() == "tiramisuRow") return i;
+        if (e.get_name() == "tiramisuColumn") return j;
+        if (e.get_name() == "tiramisuStep") return k;
+        throw std::logic_error("Unbound index in a checked update");
+    }
+    return e.apply_to_operands([&](const expr &arg) { return instantiate(arg, i, j, k); });
+}
+
+template<class Update>
+bool build(stages &keep, const std::string &prefix, computation &seed, buffer &out,
+           int rows, int cols, int first, int count, const Halide::Target &target,
+           register_tile tile, Update &update) {
+    const int lanes = target.natural_vector_size<float>();
+    const auto regions = partition(rows, cols, lanes, tile);
+    auto *f = global::get_implicit_function();
+    if (!f || !valid_prefix(prefix) || regions.empty()) return false;
+    for (std::size_t n = 0; n < regions.size(); ++n)
+        if (!f->get_computation_by_name(prefix + std::to_string(keep.size() + n)).empty())
+            return false;
+    keep.reserve(keep.size() + regions.size());
+    graph_reader::construct(keep, *f, [&] {
+        computation *previous = &seed;
+        for (const auto &p : regions) {
+            const std::string id = prefix + std::to_string(keep.size());
+            std::vector<var> axes;
+            auto axis = [&](const char *suffix, int extent) -> expr {
+                if (extent == 1) return expr(0);
+                axes.emplace_back(id + suffix, 0, extent);
+                return axes.back();
+            };
+            // io, jo, k, row, vector group, lane. ISL elides singleton axes.
+            const expr io = axis("io", p.blocks_i);
+            const expr jo = axis("jo", p.blocks_j);
+            var k(id + "k", first, first + count);
+            axes.push_back(k);
+            const int row_level = static_cast<int>(axes.size());
+            const expr r = axis("r", p.height);
+            const int group_level = static_cast<int>(axes.size());
+            const expr g = axis("g", p.groups);
+            const expr v = axis("v", p.width);
+            const expr i = io * p.height + r + p.i;
+            const expr j = jo * (p.groups * p.width) + g * p.width + v + p.j;
+            keep.emplace_back(new computation(id, axes, update(i, j, k)));
+            auto &stage = *keep.back();
+            stage.store_in(&out, {i, j});
+            if (!graph_reader::exact_axes(stage, axes))
+                throw std::runtime_error("Register tile has stale loop levels or bounds");
+            if (p.width == lanes && !stage.vectorize(axes.back(), target))
+                throw std::runtime_error("Expected a complete independent vector group");
+            if (p.width > 1 && p.width * 2 == lanes)
+                stage.tag_vector_level(axes.back(), p.width);
+            if (p.height > 1 && tile.unroll_rows) stage.tag_unroll_level(row_level);
+            if (p.groups > 1 && tile.unroll_groups) stage.tag_unroll_level(group_level);
+            previous->then(stage, computation::root);
+            previous = &stage;
+        }
+    });
+    return true;
+}
+
+}  // namespace register_detail
+
+// Analyze a single ordered FP32 reduction before adding any updates. The
+// seed initializes C exactly once. The callback takes logical i, j, k and
+// must be pure. Only the caller knows the physical runtime buffers.
+template<class Update>
+register_plan analyze(computation &seed, buffer &out, int rows, int cols, int first, int count,
+                      const Halide::Target &target, cell_contract contract, Update update,
+                      const plan_options &options = {}) {
+    return register_detail::inspect_problem(seed, out, rows, cols, first, count, target,
+                                            contract, update, options, nullptr);
+}
+
+// False means no stage was registered. Retain keep until codegen. Generate
+// in a dedicated process and publish files only after successful verification.
+template<class Update>
+bool apply(stages &keep, const std::string &prefix, computation &seed, buffer &out,
+           int rows, int cols, int first, int count, const Halide::Target &target,
+           cell_contract contract, Update update, const register_plan &plan) {
+    if (plan.state != decision::applied) return false;
+    expr frozen;
+    auto fresh = register_detail::inspect_problem(seed, out, rows, cols, first, count,
+                                                  target, contract, update, plan.options, &frozen);
+    if (fresh.state != decision::applied || fresh.variant != plan.variant ||
+        fresh.lanes != plan.lanes || fresh.version != plan.version ||
+        fresh.signature != plan.signature || fresh.tile.rows != plan.tile.rows ||
+        fresh.tile.groups != plan.tile.groups || fresh.tile.unroll_rows != plan.tile.unroll_rows ||
+        fresh.tile.unroll_groups != plan.tile.unroll_groups) return false;
+    auto emit = [&](const expr &i, const expr &j, const expr &k) {
+        return register_detail::instantiate(frozen,
+            plan.options.row_min ? i + plan.options.row_min : i,
+            plan.options.col_min ? j + plan.options.col_min : j, k);
+    };
+    return register_detail::build(keep, prefix, seed, out, rows, cols, first, count,
+                                  target, fresh.tile, emit);
+}
+
+// Source-compatible v1 API. Its contract covers the whole update, including
+// any operations outside the checked subset above. No automatic selection.
+template<class Update>
+bool register_block(stages &keep, const std::string &prefix, computation &seed,
+                    buffer &out, int rows, int cols, int first, int count,
+                    const Halide::Target &target, register_tile tile,
+                    cell_contract contract, Update update) {
+    int m, n;
+    if (contract != cell_contract::independent_dense_no_alias ||
+        first < 0 || count < 2 || first > INT32_MAX - count ||
+        !register_detail::valid_tile(tile) || !register_detail::shape(out, m, n) ||
+        out.get_elements_type() != p_float32 || out.get_argument_type() != a_output ||
+        rows != m || cols != n || !register_detail::vector_target(target) ||
+        cols < target.natural_vector_size<float>()) return false;
+    return register_detail::build(keep, prefix, seed, out, rows, cols, first, count,
+                                  target, tile, update);
+}
+
+}  // namespace schedule
+}  // namespace tiramisu
