@@ -34,7 +34,7 @@ cd -- "$(dirname -- "$0")"
 if [[ $mode != probe ]]; then
     sha256sum --strict --check --quiet SHA256SUMS ||
         fail "Package verification failed. Re-extract the trusted archive into a fresh directory."
-    for file in check_rvv check_rvv_types x100_compare; do
+    for file in check_rvv check_rvv_types x100_compare x100_example check_stencil; do
         [[ -f $file && -x $file ]] || fail "Expected executable ./$file. Check extraction and mount permissions."
     done
 fi
@@ -139,6 +139,15 @@ grep -Fxq 'PASS: 3 RVV integer widths' "$result/check.log" ||
     fail "Missing RVV integer width success marker. Inspect $result/check.log."
 grep -Fxq 'Integer VLEN=256' "$result/check.log" ||
     fail "Integer kernels did not confirm VLEN=256. Inspect $result/check.log." 77
+
+for example in x100_example check_stencil; do
+    taskset -c "$cpu" "./$example" 2>&1 | tee -a "$result/check.log" ||
+        fail "$example failed. Inspect $result/check.log." "$?"
+done
+grep -Fxq 'PASS: application selected rvv' "$result/check.log" ||
+    fail "The example did not select the RVV kernel."
+grep -Fxq 'PASS: five-point stencil' "$result/check.log" ||
+    fail "Missing stencil success marker. Inspect $result/check.log."
 
 files=(build-info.txt report.txt check.log compare.log)
 if [[ $mode == benchmark ]]; then

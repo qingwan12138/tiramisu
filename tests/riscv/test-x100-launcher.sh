@@ -26,7 +26,11 @@ taskset() {
     [[ $2 != 2 ]] || return 1
     shift 2
     [[ $1 != true ]] || return 0
-    [[ $# == 1 && ( $1 == ./check_rvv || $1 == ./check_rvv_types || $1 == ./x100_compare ) ]] || return 1
+    [[ $# == 1 ]] || return 1
+    case $1 in
+        ./check_rvv|./check_rvv_types|./x100_example|./check_stencil|./x100_compare) ;;
+        *) return 1 ;;
+    esac
     if [[ $1 == ./check_rvv_types && -e fixture/omit-marker ]]; then
         echo "PASS: 3 RVV integer widths (incomplete)"
         return 0
@@ -120,7 +124,7 @@ grep -F 'Missing RVV integer width success marker' fixture/stderr
 [[ $(<fixture/affinity.log) == $'4 true\n4 ./check_rvv\n4 ./check_rvv_types' ]]
 rm fixture/omit-marker
 expect_exit 0
-[[ $(<fixture/affinity.log) == $'2 true\n4 true\n4 ./check_rvv\n4 ./check_rvv_types\n4 ./x100_compare' ]]
+[[ $(<fixture/affinity.log) == $'2 true\n4 true\n4 ./check_rvv\n4 ./check_rvv_types\n4 ./x100_example\n4 ./check_stencil\n4 ./x100_compare' ]]
 reports=(x100-results-*.tar.gz)
 [[ ${#reports[@]} == 1 && -f ${reports[0]} ]]
 grep -Fx "X100 result archive: ./${reports[0]}" fixture/stdout

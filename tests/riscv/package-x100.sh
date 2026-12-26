@@ -15,7 +15,8 @@ archive="$prefix/../x100-rvv1p0-vlen256.tar.gz"
     echo "LLVM $(llvm-config-14 --version)"
     riscv64-linux-gnu-g++ --version
     qemu-riscv64 --version
-    riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare" "$out/types/check_rvv_types"
+    riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare" "$out/types/check_rvv_types" \
+        "$out/stencil/check_stencil"
 } > "$out/build-info.txt"
 cp tests/riscv/{rvv_runner.cpp,rvv_sizes.h,x100_compare.cpp,x100_cases.h,run-x100.sh,X100.md} \
     tests/riscv/{report-x100.py,HANDOFF.zh-CN.md,rvv_types.cpp,x100_example.cpp} \
@@ -49,6 +50,10 @@ done
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     x100_example.cpp gemm_plain_scalar.o gemm_plain_rvv.o -pthread -ldl -lm -o x100_example
 files+=(x100_example x100_example.cpp)
+stencil=(check_stencil stencil.o stencil.o.h stencil.asm stencil.elf
+         stencil_generator.cpp stencil_size.h stencil_check.cpp)
+for file in "${stencil[@]}"; do cp "stencil/$file" .; done
+files+=("${stencil[@]}")
 sha256sum "${files[@]}" > SHA256SUMS
 tar -czf "$archive" "${files[@]}" SHA256SUMS
 
@@ -63,6 +68,10 @@ qemu-riscv64 -cpu "$cpu" ./check_rvv
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     rvv_runner.cpp "${objects[@]}" -pthread -ldl -lm -o relinked
 qemu-riscv64 -cpu "$cpu" ./relinked
+qemu-riscv64 -cpu "$cpu" ./check_stencil
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -DSTENCIL_REQUIRES_RVV -I. \
+    stencil_check.cpp stencil.o -pthread -ldl -lm -o relinked_stencil
+qemu-riscv64 -cpu "$cpu" ./relinked_stencil
 qemu-riscv64 -cpu "$cpu" ./check_rvv_types
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     rvv_types.cpp "${widths[@]}" -pthread -ldl -lm -o relinked_types

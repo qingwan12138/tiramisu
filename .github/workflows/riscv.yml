@@ -95,6 +95,14 @@ jobs:
           printf '%s\n' '#include <tiramisu/riscv_runtime.h>' 'int main() { return tiramisu::runtime::rvv_bits() != 0; }' |
             c++ -std=c++17 -Ibuild/host-install/include -x c++ - -o build/check_probe
           ./build/check_probe
+      - name: Compile a standalone stencil with the installed public API
+        run: |
+          prefix="$PWD/build/$WORK/prefix"
+          bash tests/riscv/installed.sh build/host-install "$prefix" host build/installed/host
+          bash tests/riscv/installed.sh build/host-install "$prefix" rv64 build/installed/rv64
+          if [ "$PROFILE" = x100 ]; then
+            bash tests/riscv/installed.sh build/host-install "$prefix" x100 build/tests/riscv/x100/stencil
+          fi
       - name: Check existing x86 generators and wrappers
         run: HL_NUM_THREADS=1 ctest --test-dir build -R '^(12|104|109)$' --no-tests=error --output-on-failure
       - name: Reject RVV on the unmodified scalar toolchain

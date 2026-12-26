@@ -78,13 +78,15 @@ bash k3.sh
 
 ## 判断是否通过
 
-验收需要退出码 0、完整结果包和以下标记。三类检查分别覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法，以及 3 种尺寸 × 3 种调度 × 2 种指令集的 FP32 GEMM 对照。
+验收需要退出码 0、完整结果包和以下标记。检查覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法、应用端自动选择向量内核、带一圈边界的五点模板计算，以及 3 种尺寸 × 3 种调度 × 2 种指令集的 FP32 GEMM 对照。
 
 ```text
 VLEN=256
 PASS: 3 RVV kernels
 Integer VLEN=256
 PASS: 3 RVV integer widths
+PASS: application selected rvv
+PASS: five-point stencil
 PASS: 18 GEMM variants
 ```
 
@@ -101,6 +103,8 @@ PASS: 18 GEMM variants
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
   x100_example.cpp gemm_plain_scalar.o gemm_plain_rvv.o -pthread -ldl -lm -o my_example
 ```
+
+要从自己的生成器开始，可参考内层目录的 `stencil_generator.cpp`。同一份源码用已安装的 Tiramisu 生成主机、RV64GC 或 X100 的目标文件。它处理 39×17 的 FP32 图像并生成 37×15 的结果。构建脚本为仓库中的 `tests/riscv/installed.sh`，仅在独立的 Linux 开发环境中使用。
 
 ## 在空闲板子上测量
 

@@ -50,7 +50,7 @@ def check_kit(expected_commit, expected_digest):
             if item.name == "build-info.txt" and data.split(b"\n", 1)[0] != f"Tiramisu {commit}".encode():
                 raise ValueError("Archive and kit commits differ")
         needed = {"build-info.txt", "run-x100.sh", "check_rvv", "check_rvv_types",
-                  "x100_compare", "x100_example", "report-x100.py", "HANDOFF.zh-CN.md"}
+                  "x100_compare", "x100_example", "check_stencil", "report-x100.py", "HANDOFF.zh-CN.md"}
         if not needed <= seen.keys():
             raise ValueError("Missing board executables or build information")
         manifest = files["X100-SHA256SUMS"]

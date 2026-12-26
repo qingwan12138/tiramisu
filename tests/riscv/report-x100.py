@@ -145,7 +145,9 @@ def verify(source, expected_commit=None, expected_manifest=None):
     require(mode in ("verify", "benchmark"), "unknown mode")
     require(("samples.csv" in files) == (mode == "benchmark"), "mode and samples.csv disagree")
     expected = {
-        "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels", "PASS: 3 RVV integer widths"],
+        "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels",
+                      "PASS: 3 RVV integer widths", "PASS: application selected rvv",
+                      "PASS: five-point stencil"],
         "compare.log": ["VLEN=256", "PASS: 18 GEMM variants"],
     }
     for name, success in expected.items():
@@ -220,7 +222,8 @@ def self_test():
         "build-info.txt": f"Tiramisu {commit}\nHalide test fixture\n",
         "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n"
                        f"MANIFEST_SHA256={digest}\n"),
-        "check.log": "VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n",
+        "check.log": ("VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n"
+                      "PASS: application selected rvv\nPASS: five-point stencil\n"),
         "compare.log": "VLEN=256\nPASS: 18 GEMM variants\n",
     }
 
