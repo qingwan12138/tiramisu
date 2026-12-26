@@ -144,6 +144,16 @@ def build(work, rows):
             log = invoke(place, place / "run.log", run)
             phase = "oracle"
             check_output(row, target, log)
+            if target == "host" and key == "196":
+                # The baseline host wrapper returns success even if only the
+                # first three of nine rows are written. Check that same object.
+                phase = "host-border"
+                stronger = place / "checked.cpp"
+                stronger.write_text(adapt(row)[1])
+                invoke(place, place / "checked-link.log",
+                       ["g++", "-std=c++17", f"-I{HERE}", f"-I{TESTS}", f"-I{DEP}/include",
+                        stronger, output, "-pthread", "-ldl", "-lm", "-o", "checked"])
+                check_output(row, "rv64", invoke(place, place / "checked.log", ["./checked"]))
             if target == "rv64":
                 shutil.copy2(exe, board / ("test_" + key))
             return key, target, "PASS", hashlib.sha256(exe.read_bytes()).hexdigest()

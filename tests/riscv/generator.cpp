@@ -35,6 +35,14 @@ void emit(const std::vector<buffer *> &args, const std::string &name, bool host)
         tiramisu::codegen(args, path, Target(Target::Linux, Target::RISCV, 16));
     } else if (name == "bad_jit") {
         tiramisu::codegen(args, path, rv64.with_feature(Target::JIT));
+    } else if (name == "bad_rv32") {
+        tiramisu::codegen(args, path, Target(Target::Linux, Target::RISCV, 32));
+    } else if (name == "bad_os") {
+        tiramisu::codegen(args, path, Target(Target::Windows, Target::RISCV, 64));
+    } else if (name == "bad_abi") {
+        tiramisu::codegen(args, path, rv64.with_feature(Target::SoftFloatABI));
+    } else if (name == "foreign_feature") {
+        tiramisu::codegen(args, path, rv64.with_feature(Target::AVX));
     } else if (name == "unknown") {
         tiramisu::codegen(args, path, Target());
     } else {
@@ -135,6 +143,7 @@ int main(int argc, char **argv) {
     tiramisu::init(name);
     if (name == "add_plain" || name == "add_unrolled" || name == "add_legacy" ||
         name == "bad_bits" || name == "bad_jit" || name == "unknown" ||
+        name == "bad_rv32" || name == "bad_os" || name == "bad_abi" || name == "foreign_feature" ||
         name == "wrong_arch_rvv" || name == "raw_rvv") {
         vector_add(name, host);
     } else if (name == "gemm_plain" || name == "gemm_tiled" || name == "gemm_swapped") {

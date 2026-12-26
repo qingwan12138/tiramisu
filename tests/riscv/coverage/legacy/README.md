@@ -22,7 +22,11 @@ checks returned status and supplies exact extent and element comparisons.
 It preserves both transposed input calls in 85. In 183/184 inputs are filled
 before the adapted smoke call. These two and 191 have compiler legality
 assertions, with no numeric reference. 196 gains an interior / untouched
-border check on the adapted path. Original host tests are reported separately.
+border check on the adapted path. The same check also runs on its original
+host object after executing the unmodified driver. That generator directly
+tags a nine-row loop with an unroll factor of three. Using the factor as
+the extent would silently drop six rows. Keep the full loop if the requested
+factor cannot be proven to match its extent.
 
 The runner checks both ELF files and runs the cross-linked tests with V
 disabled in QEMU. Every phase has a log. A missing comparison, status error,

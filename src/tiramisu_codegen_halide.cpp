@@ -2204,7 +2204,6 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
 
                         // A later interchange can leave a depth-based tag on a different
                         // loop. Never truncate or extend a known extent to fit the tag.
-                        // Preserve the existing treatment of symbolic bounds.
                         const auto extent = simplify(cond_upper_bound_halide_format - init_expr);
                         const auto *signed_extent = extent.as<Halide::Internal::IntImm>();
                         const auto *unsigned_extent = extent.as<Halide::Internal::UIntImm>();
@@ -2214,9 +2213,12 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                                   << " for " << tagged_stmts[tt].first << " at level " << level
                                   << ". Apply interchange and tiling before vectorize().", true);
                         }
-                        cond_upper_bound_halide_format = simplify(init_expr + Halide::Expr(vector_length));
-                        fortype = Halide::Internal::ForType::Vectorized;
-                        DEBUG(3, tiramisu::str_dump("Loop vectorized"));
+                        if (signed_extent || unsigned_extent) {
+                            fortype = Halide::Internal::ForType::Vectorized;
+                        } else {
+                            std::cerr << "Skipping unproven vector extent " << extent
+                                      << " for " << tagged_stmts[tt].first << '\n';
+                        }
 
                         /*
                           The following code checks if the upper bound is a constant.
@@ -2289,42 +2291,22 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         DEBUG(3, tiramisu::str_dump("Trying to unroll at level ");
                                 tiramisu::str_dump(std::to_string(level)));
 
-			int unrolling_factor = fct.get_unrolling_factor(tagged_stmts[tt].first, level);
-
-			// Check if the user provided an unrolling factor. If
-			// unrolling_factor is 0 then the user did not provide
-			// a facor, thus we have to use the loop extent as
-			// factor (which should work in most cases but not
-			// always). If the user provided a factor, we use it.
-			if (unrolling_factor == 1)
-			{
-			    // Unrolling by a factor of 1 is a no-op: separateAndSplit does
-			    // not create a real inner loop for it, so the level here is the
-			    // full loop. Clamping its extent to init+1 (as below) would
-			    // truncate that full loop to a single iteration and silently
-			    // corrupt the results. Leave the loop unchanged and untagged.
-			    DEBUG(3, tiramisu::str_dump("Unrolling factor 1 is a no-op; loop left unchanged."));
-			}
-			else if (unrolling_factor != 0)
-			{
-			    cond_upper_bound_halide_format = simplify(init_expr + Halide::Expr(unrolling_factor)); // fix: extent=upper-init, so upper must be init+factor for non-zero-min (reversed/shifted) loops
-			    fortype = Halide::Internal::ForType::Unrolled;
-			    DEBUG(3, tiramisu::str_dump("Loop unrolled"));
-			}
-			else
-			{
-			    const Halide::Internal::IntImm *extent =
-				    cond_upper_bound_halide_format.as<Halide::Internal::IntImm>();
-			    if (extent) {
-				fortype = Halide::Internal::ForType::Unrolled;
-				DEBUG(3, tiramisu::str_dump("Loop unrolled"));
-			    } else {
-				DEBUG(3, tiramisu::str_dump("Loop not unrolled (extent is non constant)"));
-				DEBUG(3, std::cout << cond_upper_bound_halide_format << std::endl);
-				DEBUG(3, tiramisu::str_dump("Please pass the unrolling factor to the unrolling command."));
-			    }
-			}
-
+                        const int factor = fct.get_unrolling_factor(tagged_stmts[tt].first, level);
+                        const auto extent = simplify(cond_upper_bound_halide_format - init_expr);
+                        const auto *si = extent.as<Halide::Internal::IntImm>();
+                        const auto *ui = extent.as<Halide::Internal::UIntImm>();
+                        // A tag is a request on an existing loop, not a new bound.
+                        // unroll() already splits off complete groups. A stale tag
+                        // or a manually supplied mismatch must preserve all writes.
+                        const bool matches = (si && si->value > 0 && (!factor || si->value == factor)) ||
+                            (ui && ui->value > 0 && (!factor || ui->value == static_cast<uint64_t>(factor)));
+                        if (factor != 1 && matches) {
+                            fortype = Halide::Internal::ForType::Unrolled;
+                        } else if (factor != 1) {
+                            std::cerr << "Skipping unroll tag on " << tagged_stmts[tt].first
+                                      << " at level " << level << ": factor " << factor
+                                      << ", actual extent " << extent << '\n';
+                        }
                         // Since this statement is treated, remove it from the list of
                         // tagged statements so that it does not get treated again later.
                         tagged_stmts[tt].first = "";
@@ -4091,6 +4073,11 @@ void function::compile_halide_obj(const std::string &obj_file_name, const Halide
                   "Run tests/riscv/build-deps.sh x100 and use its prefix.", true);
         }
 #endif
+    }
+    if (target.arch == Halide::Target::RISCV && !supports_riscv_cpu_target(target)) {
+        ERROR("Unsupported RISC-V CPU target " << target.to_string()
+              << ". AOT requires RV64 Linux LP64D with a matching Halide backend. "
+                 "Check ABI, target features and the RVV build prefix.", true);
     }
     if (!target.supported()) {
         ERROR("The linked Halide library does not support " << target.to_string()

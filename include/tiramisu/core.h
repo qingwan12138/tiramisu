@@ -40,6 +40,7 @@ class send_recv;
 class wait;
 class sync;
 class xfer_prop;
+namespace schedule { struct graph_reader; }
 
 namespace auto_scheduler
 {
@@ -145,6 +146,12 @@ void init();
  */
 Halide::Target spacemit_x100_target();
 
+/** True for a supported Linux RV64GC/LP64D CPU AOT target. Checks the
+ *  linked compiler and requested features only. Query the executing thread
+ *  independently with runtime::rvv_bits() before dispatching an RVV object.
+ */
+bool supports_riscv_cpu_target(const Halide::Target &target);
+
 /** Generate a CPU object for an explicit Halide target, including its exact feature set.
  *  For example, use Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64)
  *  for RV64 Linux. This does not change the default target for other calls.
@@ -219,6 +226,7 @@ void prepare_schedules_for_legality_checks(bool reset_static_dimesion = false);
 class function
 {
     // Friend classes.  They can access the private members of the "function" class.
+    friend schedule::graph_reader;
     friend buffer;
     friend computation;
     friend constant;
@@ -1954,6 +1962,7 @@ public:
   */
 class computation
 {
+    friend schedule::graph_reader;
     friend input;
     friend function;
     friend generator;

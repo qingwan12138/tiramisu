@@ -98,11 +98,30 @@ void init()
     fct->codegen(arguments, obj_filename, gen_architecture_flag, gen_python = gen_python);
 }
 
+bool supports_riscv_cpu_target(const Halide::Target &target)
+{
+    using T = Halide::Target;
+    if (target.arch != T::RISCV || target.os != T::Linux || target.bits != 64)
+        return false;
+    // Restrict the installed CPU profile to features whose lowering/ABI is
+    // understood. This also catches features left over from a host target.
+    for (int i = 0; i < halide_target_feature_end; ++i) {
+        const auto feature = static_cast<T::Feature>(i);
+        if (target.has_feature(feature) && feature != T::RVV &&
+            feature != T::NoRuntime && feature != T::LargeBuffers &&
+            feature != T::StrictFloat && feature != T::Debug &&
+            feature != T::NoAsserts && feature != T::NoBoundsQuery)
+            return false;
+    }
+    return target.supported() &&
+           (!target.has_feature(T::RVV) || target.natural_vector_size<int32_t>() == 8);
+}
+
 Halide::Target spacemit_x100_target()
 {
     using Target = Halide::Target;
     const Target target(Target::Linux, Target::RISCV, 64, {Target::RVV});
-    if (!target.supported() || target.natural_vector_size<int32_t>() != 8) {
+    if (!supports_riscv_cpu_target(target)) {
         ERROR("X100 requires Halide with RVV 1.0 and a 256-bit vector width. "
               "Build the dedicated toolchain with tests/riscv/build-deps.sh x100.", true);
     }
@@ -1211,7 +1230,9 @@ bool computation::vectorize(var L, const Halide::Target &target)
     if (!get_schedule() || !should_schedule_this_computation() || is_inline_computation() ||
         target.has_unknowns() ||
         get_data_type() == p_none || get_data_type() == p_async ||
-        (target.arch == Halide::Target::RISCV && !target.has_feature(Halide::Target::RVV)))
+        (target.arch == Halide::Target::RISCV &&
+            (!target.has_feature(Halide::Target::RVV) || !supports_riscv_cpu_target(target))) ||
+        (target.arch != Halide::Target::RISCV && target.has_feature(Halide::Target::RVV)))
         return false;
 
     // Tags are keyed by name, so they cannot distinguish multiple definitions.

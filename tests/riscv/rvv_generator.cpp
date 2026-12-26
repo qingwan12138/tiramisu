@@ -13,6 +13,18 @@ namespace {
 void check_fallbacks(const Halide::Target &target) {
     auto *f = global::get_implicit_function();
     var i("i");
+    computation fresh("{fresh[i]: 0<=i<16}", expr(1), true, p_int32, f);
+    if (!supports_riscv_cpu_target(target)) ERROR("Expected a supported RVV target", true);
+    for (auto feature : {Halide::Target::SoftFloatABI, Halide::Target::AVX, Halide::Target::JIT}) {
+        const auto invalid = target.with_feature(feature);
+        isl_map *before = isl_map_copy(fresh.get_schedule());
+        if (supports_riscv_cpu_target(invalid) || fresh.vectorize(i, invalid) ||
+            isl_map_is_equal(before, fresh.get_schedule()) != isl_bool_true ||
+            f->get_computation_by_name(fresh.get_name()).size() != 1) {
+            ERROR("An invalid target changed a fresh schedule", true);
+        }
+        isl_map_free(before);
+    }
     computation param("[n]->{param[i]: 0<=i<n}", expr(1), true, p_int32, f);
     computation offset("[n]->{offset[i]: n<=i<n+16}", expr(1), true, p_int32, f);
     computation triangle("{triangle[j,i]: 0<=i<=j<16}", expr(1), true, p_int32, f);

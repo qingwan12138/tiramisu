@@ -52,6 +52,9 @@ if [[ $platform == rv64 ]]; then
     check_rejection unknown "AOT requires a known OS"
     check_rejection bad_bits "AOT requires a known OS"
     check_rejection bad_jit "AOT cannot use the Halide JIT feature"
+    for mode in bad_rv32 bad_os bad_abi foreign_feature; do
+        check_rejection "$mode" "Unsupported RISC-V CPU target"
+    done
     rm -f after_cross.o after_cross.o.h
 fi
 

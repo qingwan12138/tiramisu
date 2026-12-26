@@ -17,6 +17,21 @@ namespace tiramisu
 namespace
 {
 
+// Tiramisu enters Halide with a statement, without a Func environment.
+// Mark operations before simplification. Marking just the final store would
+// lose the constraint on intermediate values lifted out of a reduction.
+class StrictStatement : public IRMutator
+{
+public:
+    using IRMutator::mutate;
+    Expr mutate(const Expr &value) override
+    {
+        if (!value.defined()) return value;
+        auto result = IRMutator::mutate(value);
+        return result.type().is_float() ? Halide::strict_float(result) : result;
+    }
+};
+
 string stmt_to_string(const string &str, const Stmt &s)
 {
     std::ostringstream stream;
@@ -54,8 +69,11 @@ Module lower_halide_pipeline(const string &pipeline_name,
     }
 
     
-    //    bool any_strict_float = strictify_float(env, t);
-    //    result_module.set_any_strict_float(any_strict_float);
+    if (t.has_feature(Target::StrictFloat))
+    {
+        s = StrictStatement().mutate(s);
+        result_module.set_any_strict_float(true);
+    }
 
     // Output functions should all be computed and stored at root.
     // // for (const Function &f : outputs) {
