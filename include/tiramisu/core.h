@@ -139,6 +139,13 @@ void init();
  void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const bool gen_cuda_stmt = false, bool gen_python = false);
  void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const tiramisu::hardware_architecture_t gen_architecture_flag, bool gen_python = false);
 
+/** Generate a CPU object for an explicit Halide target, including its exact feature set.
+ *  For example, use Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64)
+ *  for RV64 Linux. This does not change the default target for other calls.
+ */
+void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
+             const Halide::Target &target, bool gen_python = false);
+
 /**
  * Full check of schedule legality for this function using dependency analysis 
  * must be used after invoking : perform_full_dependency_analysis()
@@ -932,6 +939,11 @@ protected:
        * \brief Adds a new pair to the mapping field.
        */
     void add_mapping(std::pair<std::string, tiramisu::buffer *> p);
+
+private:
+    void prepare_halide_stmt(const std::vector<tiramisu::buffer *> &arguments, bool gen_cuda_stmt);
+    void compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
+                            hardware_architecture_t hw_architecture, bool gen_python) const;
     
 
 public:
@@ -1191,6 +1203,8 @@ public:
     void gen_halide_obj(const std::string &obj_file_name, const tiramisu::hardware_architecture_t hw_architecture, bool gen_python = false) const;
 
     std::string get_halide_ir(const std::vector<tiramisu::buffer *> &arguments);
+    std::string get_halide_ir(const std::vector<tiramisu::buffer *> &arguments,
+                              const Halide::Target &target);
     /**
       * Generate a Halide stmt that represents the function.
       */
@@ -1240,6 +1254,10 @@ public:
      */
     void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const bool gen_cuda_stmt = false, bool gen_python = false);
     void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const tiramisu::hardware_architecture_t gen_architecture_flag, bool gen_python = false);
+
+    /** CPU AOT compilation for a caller-specified target. */
+    void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
+                 const Halide::Target &target, bool gen_python = false);
 
     /**
       * Return the computation of the function that has the name \p str.

@@ -97,6 +97,12 @@ void init()
     fct->codegen(arguments, obj_filename, gen_architecture_flag, gen_python = gen_python);
 }
 
+void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
+             const Halide::Target &target, bool gen_python)
+{
+    global::get_implicit_function()->codegen(arguments, obj_filename, target, gen_python);
+}
+
 bool check_legality_of_function()
 {
     function *fct = global::get_implicit_function();

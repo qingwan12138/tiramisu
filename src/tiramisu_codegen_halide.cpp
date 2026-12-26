@@ -4049,20 +4049,22 @@ Halide::Expr generator::halide_expr_from_tiramisu_expr(const tiramisu::function 
 void function::gen_halide_obj(const std::string &obj_file_name, Halide::Target::OS os,
                               Halide::Target::Arch arch, int bits, const tiramisu::hardware_architecture_t hw_architecture, bool gen_python) const
 {
-    // TODO(tiramisu): For GPU schedule, we need to set the features, e.g.
-    // Halide::Target::OpenCL, etc.
-    // Note: "make test" fails on Travis machines when AVX2 is used.
-    //       Disable travis tests in .travis.yml if you switch to AVX2.
-    std::vector<Halide::Target::Feature> features =
-            {
-                    Halide::Target::AVX,
-                    Halide::Target::SSE41,
-                    //Halide::Target::AVX2,
-                    //Halide::Target::FMA,
-                    Halide::Target::LargeBuffers
-            };
+    // Preserve the original x86 defaults without leaking them into cross builds.
+    Halide::Target target(os, arch, bits, {Halide::Target::LargeBuffers});
+    if (arch == Halide::Target::X86) {
+        target.set_feature(Halide::Target::AVX);
+        target.set_feature(Halide::Target::SSE41);
+    }
+    compile_halide_obj(obj_file_name, target, hw_architecture, gen_python);
+}
 
-    Halide::Target target(os, arch, bits, features);
+void function::compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
+                                  hardware_architecture_t hw_architecture, bool gen_python) const
+{
+    if (!target.supported()) {
+        ERROR("The linked Halide library does not support " << target.to_string()
+              << ". Enable the corresponding backend in both LLVM and Halide.", true);
+    }
 
     std::vector<Halide::Argument> fct_arguments;
 

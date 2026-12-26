@@ -1622,8 +1622,7 @@ void function::add_iterator_name(const std::string &iteratorName)
 
 void function::gen_halide_obj(const std::string &obj_file_name, Halide::Target::OS os, Halide::Target::Arch arch, int bits, bool gen_python) const
 {
-  Halide::Target target = Halide::get_host_target();
-  gen_halide_obj(obj_file_name, target.os, target.arch, target.bits, tiramisu::hardware_architecture_t::arch_cpu, gen_python = gen_python);
+    gen_halide_obj(obj_file_name, os, arch, bits, hardware_architecture_t::arch_cpu, gen_python);
 }
 
 void function::gen_halide_obj(const std::string &obj_file_name, bool gen_python) const
@@ -1640,21 +1639,13 @@ void function::gen_halide_obj(const std::string &obj_file_name, const tiramisu::
 
 std::string function::get_halide_ir(const std::vector<tiramisu::buffer *> &arguments)
 {
-    this->set_arguments(arguments);
-    this->lift_dist_comps();
-    this->gen_time_space_domain();
-    this->gen_isl_ast();
-    this->gen_halide_stmt();
+    return get_halide_ir(arguments, Halide::get_host_target());
+}
 
-    Halide::Target t = Halide::get_host_target();
-    std::vector<Halide::Target::Feature> features =
-            {
-                    Halide::Target::AVX,
-                    Halide::Target::SSE41,
-                    //Halide::Target::AVX2,
-                    //Halide::Target::FMA,
-                    Halide::Target::LargeBuffers
-            };
+std::string function::get_halide_ir(const std::vector<tiramisu::buffer *> &arguments,
+                                    const Halide::Target &t)
+{
+    prepare_halide_stmt(arguments, false);
 
     std::vector<Halide::Argument> fct_arguments;
 
@@ -2956,7 +2947,7 @@ void tiramisu::function::gen_halide_bug_workaround_computations(){
     first_cpt = comp;
 }
 
-void tiramisu::function::codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const bool gen_cuda_stmt, bool gen_python)
+void function::prepare_halide_stmt(const std::vector<tiramisu::buffer *> &arguments, bool gen_cuda_stmt)
 {
     if (gen_cuda_stmt)
     {
@@ -2977,7 +2968,20 @@ void tiramisu::function::codegen(const std::vector<tiramisu::buffer *> &argument
         this->gen_cuda_stmt();
     }
     this->gen_halide_stmt();
-    this->gen_halide_obj(obj_filename, gen_python = gen_python);
+}
+
+void function::codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename,
+                       const bool gen_cuda_stmt, bool gen_python)
+{
+    prepare_halide_stmt(arguments, gen_cuda_stmt);
+    gen_halide_obj(obj_filename, gen_python);
+}
+
+void function::codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
+                       const Halide::Target &target, bool gen_python)
+{
+    prepare_halide_stmt(arguments, false);
+    compile_halide_obj(obj_filename, target, hardware_architecture_t::arch_cpu, gen_python);
 }
 
 /*
