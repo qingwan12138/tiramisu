@@ -20,5 +20,11 @@ if (WITH_RVV_TESTS)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/rvv.sh"
                 "$<TARGET_FILE:rvv_generator>" "${RISCV_HALIDE_INCLUDE}"
                 "${CMAKE_CURRENT_BINARY_DIR}/x100")
-    set_tests_properties(rvv_x100 PROPERTIES TIMEOUT 180 LABELS "riscv;rvv")
+    add_executable(rvv_types_generator rvv_types_generator.cpp)
+    target_link_libraries(rvv_types_generator PRIVATE tiramisu)
+    add_test(NAME rvv_x100_types
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/rvv-types.sh"
+                "$<TARGET_FILE:rvv_types_generator>" "${RISCV_HALIDE_INCLUDE}"
+                "${CMAKE_CURRENT_BINARY_DIR}/x100/types")
+    set_tests_properties(rvv_x100 rvv_x100_types PROPERTIES TIMEOUT 180 LABELS "riscv;rvv")
 endif()

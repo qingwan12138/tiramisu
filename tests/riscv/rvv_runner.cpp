@@ -1,11 +1,14 @@
 #include <HalideBuffer.h>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "riscv_runtime.h"
+#include <limits>
 #include <type_traits>
+
+#include "riscv_runtime.h"
 
 #include "rvv_sizes.h"
 #include "rvv_add_i32.o.h"
@@ -62,33 +65,25 @@ void check_add(int seed) {
     }
 }
 
-// Small multiples of 1/8 keep all products and sums exactly representable.
-double sample(int i, int j, int seed) {
-    return ((7 * i + 11 * j + i * j + seed * 3) % 37 - 18) * 0.125;
-}
-
 template<typename T>
-Buffer<T> matrix(int m, int n, int seed) {
-    Buffer<T> out(n, m);
-    for (int i = 0; i < m; ++i)
-        for (int j = 0; j < n; ++j)
-            out(j, i) = static_cast<T>(sample(i, j, seed));
-    return out;
-}
-
-double product(int i, int j, int seed) {
-    double acc = 0;
-    for (int k = 0; k < inner; ++k)
-        acc += sample(i, k, seed) * sample(k, j, seed + 1);
-    return 1.5 * acc;
-}
-
-template<typename T>
-void check_matrix(int seed) {
+void check_matrix(int seed, bool fractional = false) {
+    static_assert(std::numeric_limits<long double>::digits > std::numeric_limits<T>::digits);
     constexpr bool chain = std::is_same_v<T, double>;
     const char *name = chain ? "rvv_2mm_f64" : "rvv_gemm_f32";
-    auto a = matrix<T>(rows, inner, seed);
-    auto b = matrix<T>(inner, chain ? middle : cols, seed + 1);
+    // Eighths give exact dot products. Elevenths exercise rounding and cancellation.
+    auto sample = [fractional](int i, int j, int s) {
+        const int numerator = (7 * i + 11 * j + i * j + s * 3) % 37 - 18;
+        return static_cast<T>(numerator) / (fractional ? 11 : 8);
+    };
+    auto matrix = [&](int m, int n, int s) {
+        Buffer<T> buf(n, m);
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < n; ++j)
+                buf(j, i) = sample(i, j, s);
+        return buf;
+    };
+    auto a = matrix(rows, inner, seed);
+    auto b = matrix(inner, chain ? middle : cols, seed + 1);
     GuardedOutput<T, rows * cols> storage;
     Buffer<T> out(storage.data(), cols, rows);
     for (int i = 0; i < rows; ++i)
@@ -96,25 +91,39 @@ void check_matrix(int seed) {
             out(j, i) = static_cast<T>(sample(i, j, seed + 3));
 
     if constexpr (chain) {
-        auto c = matrix<T>(middle, cols, seed + 2);
+        auto c = matrix(middle, cols, seed + 2);
         require(rvv_2mm_f64(a.raw_buffer(), b.raw_buffer(), c.raw_buffer(), out.raw_buffer()) == 0,
                 name, "kernel error");
     } else {
         require(rvv_gemm_f32(a.raw_buffer(), b.raw_buffer(), out.raw_buffer()) == 0, name, "kernel error");
     }
     storage.check(name);
+
+    // Bound the error by gamma_n times the sum of absolute products. Each
+    // path has two multiplications and up to inner additions, then one more
+    // multiply and middle additions in 2mm. Use epsilon (twice unit roundoff)
+    // to include the much smaller long-double reference error.
+    const int n = 2 + inner + (chain ? 1 + middle : 0);
+    const long double nu = n * std::numeric_limits<T>::epsilon();
+    const long double gamma = fractional ? nu / (1 - nu) : 0;
     for (int i = 0; i < rows; ++i) {
         for (int j = 0; j < cols; ++j) {
-            double ref = 0.5 * sample(i, j, seed + 3);
-            if constexpr (chain) {
-                for (int l = 0; l < middle; ++l)
-                    ref += product(i, l, seed) * sample(l, j, seed + 2);
-            } else {
-                ref += product(i, j, seed);
+            long double ref = 0.5L * sample(i, j, seed + 3);
+            long double magnitude = std::abs(ref);
+            for (int l = 0; l < (chain ? middle : 1); ++l) {
+                const long double factor = chain ? sample(l, j, seed + 2) : 1;
+                long double dot = 0;
+                for (int k = 0; k < inner; ++k) {
+                    const long double term = 1.5L * sample(i, k, seed) * sample(k, chain ? l : j, seed + 1);
+                    dot += term;
+                    magnitude += std::abs(term * factor);
+                }
+                ref += dot * factor;
             }
-            if (out(j, i) != ref) {
-                std::fprintf(stderr, "FAIL %s[%d,%d]: got %.17g, expected %.17g\n",
-                             name, i, j, static_cast<double>(out(j, i)), ref);
+            const long double tolerance = gamma * magnitude;
+            if (!std::isfinite(out(j, i)) || std::abs(out(j, i) - ref) > tolerance) {
+                std::fprintf(stderr, "FAIL %s[%d,%d]: got %.17g, expected %.17Lg +/- %.4Lg\n",
+                             name, i, j, static_cast<double>(out(j, i)), ref, tolerance);
                 std::exit(1);
             }
         }
@@ -139,5 +148,7 @@ int main() {
         check_matrix<float>(seed);
         check_matrix<double>(seed);
     }
+    check_matrix<float>(3, true);
+    check_matrix<double>(3, true);
     std::puts("PASS: 3 RVV kernels");
 }

@@ -15,21 +15,29 @@ archive="$prefix/../x100-rvv1p0-vlen256.tar.gz"
     echo "LLVM $(llvm-config-14 --version)"
     riscv64-linux-gnu-g++ --version
     qemu-riscv64 --version
-    riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare"
+    riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare" "$out/types/check_rvv_types"
 } > "$out/build-info.txt"
 cp tests/riscv/{rvv_runner.cpp,rvv_sizes.h,x100_compare.cpp,x100_cases.h,run-x100.sh,X100.md} \
-    tests/riscv/{report-x100.py,HANDOFF.zh-CN.md} include/tiramisu/riscv_runtime.h LICENSE "$out/"
+    tests/riscv/{report-x100.py,HANDOFF.zh-CN.md,rvv_types.cpp} include/tiramisu/riscv_runtime.h LICENSE "$out/"
+cp "$out/types/"{check_rvv_types,types-256.log,types-512.log} "$out/"
 cp "$prefix"/include/{HalideRuntime.h,HalideBuffer.h} "$out/"
 cp "$prefix/share/doc/Halide/LICENSE.txt" "$out/Halide-LICENSE.txt"
 cd "$out"
 chmod +x run-x100.sh
 files=(check_rvv run-x100.sh build-info.txt rvv_runner.cpp rvv_sizes.h riscv_runtime.h HalideBuffer.h HalideRuntime.h
        LICENSE Halide-LICENSE.txt X100.md 256.log 512.log x100_compare x100_cases.h x100_compare.cpp
-       compare-{0,128,256,512}.log report-x100.py HANDOFF.zh-CN.md)
+       compare-{0,128,256,512}.log report-x100.py HANDOFF.zh-CN.md
+       check_rvv_types rvv_types.cpp types-256.log types-512.log)
 objects=()
 for kernel in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
     files+=("$kernel".{o,o.h,asm,elf,trace})
     objects+=("$kernel.o")
+done
+widths=()
+for kernel in rvv_add_i8 rvv_add_u16 rvv_add_i64; do
+    cp "types/$kernel".{o,o.h,asm,elf,trace} .
+    files+=("$kernel".{o,o.h,asm,elf,trace})
+    widths+=("$kernel.o")
 done
 pairs=()
 for kernel in gemm_{plain,tiled,unrolled}_{scalar,rvv}; do
@@ -50,6 +58,10 @@ qemu-riscv64 -cpu "$cpu" ./check_rvv
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     rvv_runner.cpp "${objects[@]}" -pthread -ldl -lm -o relinked
 qemu-riscv64 -cpu "$cpu" ./relinked
+qemu-riscv64 -cpu "$cpu" ./check_rvv_types
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
+    rvv_types.cpp "${widths[@]}" -pthread -ldl -lm -o relinked_types
+qemu-riscv64 -cpu "$cpu" ./relinked_types
 qemu-riscv64 -cpu "$cpu" ./x100_compare
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     x100_compare.cpp "${pairs[@]}" -pthread -ldl -lm -o relinked_compare

@@ -119,7 +119,11 @@ bool comparison_gemm(const std::string &name, const Halide::Target &x100) {
         return false;
     if (isa != "scalar" && isa != "rvv") return false;
     const bool rvv = isa == "rvv";
-    const auto target = rvv ? x100 : Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64);
+    // Supply the weak Halide runtime only once, from an RV64GC object.
+    // Link order must never pull in an RVV implementation on a scalar CPU.
+    auto target = rvv ? x100 : Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64);
+    if (name != "gemm_plain_scalar")
+        target.set_feature(Halide::Target::NoRuntime);
     namespace shape = x100_test;
     var i("i", 0, shape::rows), j("j", 0, shape::cols), k("k", 0, shape::inner);
     input a("a", {i, k}, p_float32), b("b", {k, j}, p_float32);

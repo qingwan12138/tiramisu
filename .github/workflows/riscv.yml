@@ -87,8 +87,14 @@ jobs:
             -DWITH_RVV_TESTS=${{ matrix.rvv }} -DCMAKE_PREFIX_PATH="$prefix" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
             -DISL_LIB_DIRECTORY="$prefix/lib"
           targets="riscv_aot_generator test_12 test_104 test_109"
-          if [ "$PROFILE" = x100 ]; then targets="$targets rvv_generator"; fi
+          if [ "$PROFILE" = x100 ]; then targets="$targets rvv_generator rvv_types_generator"; fi
           cmake --build build --parallel "$JOBS" --target $targets
+      - name: Validate the installed headers and portable CPU probe
+        run: |
+          cmake --install build --prefix "$PWD/build/host-install"
+          printf '%s\n' '#include <tiramisu/riscv_runtime.h>' 'int main() { return tiramisu::runtime::rvv_bits() != 0; }' |
+            c++ -std=c++17 -Ibuild/host-install/include -x c++ - -o build/check_probe
+          ./build/check_probe
       - name: Check existing x86 generators and wrappers
         run: HL_NUM_THREADS=1 ctest --test-dir build -R '^(12|104|109)$' --no-tests=error --output-on-failure
       - name: Reject RVV on the unmodified scalar toolchain
@@ -110,12 +116,15 @@ jobs:
       - name: Exercise the launcher and offline report checker with a simulated CPU list
         if: matrix.profile == 'x100'
         run: bash tests/riscv/test-x100-launcher.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz
+      - name: Prepare the portable K3 kit and check the archive before deployment
+        if: matrix.profile == 'x100'
+        run: bash tests/riscv/prepare-k3.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz build/rvv-x100/ready
       - name: Save X100 kernels, instruction evidence and correctness executable
         if: matrix.profile == 'x100'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: x100-rvv1p0-vlen256
-          path: build/rvv-x100/x100-rvv1p0-vlen256.tar.gz
+          path: build/rvv-x100/ready/
           if-no-files-found: error
           retention-days: 14
       - name: Package verified RV64 files with their build information

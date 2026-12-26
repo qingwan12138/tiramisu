@@ -10,6 +10,7 @@ import re
 import tarfile
 import zlib
 from statistics import median
+from typing import NamedTuple
 
 
 BASE = {"build-info.txt", "report.txt", "check.log", "compare.log"}
@@ -19,6 +20,12 @@ ISAS = ("scalar", "rvv")
 ROUNDS, CALLS = 24, 16
 HEADER = ("kind,schedule,isa,round,position,calls,elapsed_ns,ns_per_call,"
           "median_ns,mad_ns,cpu,vlen_bits")
+
+
+class Run(NamedTuple):
+    metadata: dict
+    batches: tuple
+    stats: dict
 
 
 def require(condition, message):
@@ -63,10 +70,16 @@ def order():
             yield r + 1, p + 1, SCHEDULES[index], ISAS[(r + p) % 2]
 
 
+def summarize(values):
+    center = median(values)
+    return center, median(abs(t - center) for t in values)
+
+
 def statistics(text, cpu):
     rows = csv.reader(io.StringIO(text), strict=True)
     require(next(rows, []) == HEADER.split(","), "invalid samples.csv header")
     samples = {(s, isa): [] for s in SCHEDULES for isa in ISAS}
+    batches = []
     for r, p, schedule, isa in order():
         row = next(rows, [])
         label = f"invalid sample at round {r}, position {p}"
@@ -74,14 +87,14 @@ def statistics(text, cpu):
                 row[:6] == ["sample", schedule, isa, str(r), str(p), str(CALLS)] and
                 row[8:] == ["", "", cpu, "256"], label)
         require(re.fullmatch(r"[1-9][0-9]{0,18}", row[6]) and int(row[6]) < 2**63, label)
-        ns = int(row[6]) / CALLS
+        batches.append(int(row[6]))
+        ns = batches[-1] / CALLS
         require(row[7] == f"{ns:.6f}", label)
         samples[schedule, isa].append(ns)
 
     result = {}
     for (schedule, isa), times in samples.items():
-        center = median(times)
-        mad = median(abs(t - center) for t in times)
+        center, mad = summarize(times)
         expected = ["summary", schedule, isa] + [""] * 5 + [
             f"{center:.6f}", f"{mad:.6f}", cpu, "256"]
         require(next(rows, []) == expected, f"invalid summary for {schedule}/{isa}")
@@ -89,12 +102,14 @@ def statistics(text, cpu):
     require(next(rows, None) is None, "extra samples.csv rows")
 
     # Pair the two batches from the same round before computing a median.
-    return [(s, *result[s, "scalar"], *result[s, "rvv"],
-             median(a / b for a, b in zip(samples[s, "scalar"], samples[s, "rvv"])))
-            for s in SCHEDULES]
+    stats = {}
+    for s in SCHEDULES:
+        ratios = [a / b for a, b in zip(samples[s, "scalar"], samples[s, "rvv"])]
+        stats[s] = result[s, "scalar"], result[s, "rvv"], summarize(ratios)
+    return tuple(batches), stats
 
 
-def verify(source, expected_commit=None):
+def verify(source, expected_commit=None, expected_manifest=None):
     files = read_archive(source)
     match = re.fullmatch(r"Tiramisu ([0-9a-f]{40})", files["build-info.txt"].partition("\n")[0])
     require(match, "invalid build-info.txt commit")
@@ -108,37 +123,90 @@ def verify(source, expected_commit=None):
                 and key not in info, "invalid or duplicate report.txt key")
         info[key] = value
     cpu, mode, kernel = (info.get(k, "") for k in ("CPU", "MODE", "KERNEL"))
+    manifest = info.get("MANIFEST_SHA256", "").lower()
+    require(re.fullmatch(r"[0-9a-f]{64}", manifest), "invalid MANIFEST_SHA256")
+    require(expected_manifest is None or manifest == expected_manifest, "build manifest mismatch")
+    governor = info.get("GOVERNOR")
+    require(governor is None or (governor.strip() and governor.isprintable()), "invalid governor")
     require(info.get("MODEL") == "spacemit,x100", "unexpected CPU model")
     require(re.fullmatch(r"[0-9]+", cpu), "invalid CPU number")
     require(kernel.strip() and kernel.isprintable(), "invalid kernel release")
     require(mode in ("verify", "benchmark"), "unknown mode")
     require(("samples.csv" in files) == (mode == "benchmark"), "mode and samples.csv disagree")
-    for name, success in (("check.log", "PASS: 3 RVV kernels"),
-                          ("compare.log", "PASS: 6 GEMM variants")):
+    expected = {
+        "check.log": ["VLEN=256", "PASS: 3 RVV kernels", "PASS: 3 RVV integer widths"],
+        "compare.log": ["VLEN=256", "PASS: 6 GEMM variants"],
+    }
+    for name, success in expected.items():
         status = [line for line in files[name].splitlines()
                   if line.startswith(("VLEN=", "PASS:", "FAIL", "SKIP"))]
-        require(sorted(status) == sorted(["VLEN=256", success]), f"invalid {name}")
-    results = statistics(files["samples.csv"], cpu) if mode == "benchmark" else []
-    return commit, cpu, kernel, mode, results
+        require(sorted(status) == sorted(success), f"invalid {name}")
+    metadata = dict(COMMIT=commit, MANIFEST_SHA256=manifest, CPU=cpu, KERNEL=kernel,
+                    MODE=mode, GOVERNOR=governor)
+    batches, stats = statistics(files["samples.csv"], cpu) if mode == "benchmark" else ((), {})
+    return Run(metadata, batches, stats)
 
 
-def report(record):
-    commit, cpu, kernel, mode, results = record
-    print(f"Verified {mode} archive for Tiramisu {commit}")
-    print(f"SpacemiT X100  CPU {cpu}  Linux {kernel}  VLEN=256")
-    if results:
-        print("Per-call times in ns, median and MAD. Speedup is the median paired scalar/RVV ratio.")
-        print("Schedule       Scalar         MAD         RVV         MAD     Speedup")
-        for name, scalar, smad, rvv, rmad, ratio in results:
-            print(f"{name:10} {scalar:10.3f} {smad:11.3f} {rvv:11.3f} {rmad:11.3f} {ratio:10.3f}x")
+def combine(runs):
+    if len(runs) == 1:
+        return None
+    seen = set()
+    for i, run in enumerate(runs, 1):
+        require(run.metadata["MODE"] == "benchmark", "multiple archives require benchmark mode")
+        for key, value in runs[0].metadata.items():
+            require(run.metadata[key] == value, f"run {i}: inconsistent {key}")
+        # Compare raw elapsed times, ignoring timestamps, CSV quoting and tar metadata.
+        require(run.batches not in seen, f"run {i}: duplicate samples")
+        seen.add(run.batches)
+    # Each run contributes one median per metric, regardless of its variability.
+    return {s: [summarize([run.stats[s][i][0] for run in runs]) for i in range(3)]
+            for s in SCHEDULES}
+
+
+def table(stats):
+    print("Schedule       Scalar         MAD         RVV         MAD    Speedup      MAD")
+    for name, ((scalar, smad), (rvv, rmad), (ratio, spread)) in stats.items():
+        print(f"{name:10} {scalar:10.3f} {smad:11.3f} {rvv:11.3f} {rmad:11.3f}"
+              f" {ratio:9.3f}x {spread:7.3f}x")
+
+
+def report(paths, runs, combined, matched):
+    info = runs[0].metadata
+    print(f"Verified {info['MODE']} results for Tiramisu {info['COMMIT']}")
+    source = "matched supplied file" if matched else "reported"
+    print(f"Build manifest SHA-256 ({source}): {info['MANIFEST_SHA256']}")
+    print(f"SpacemiT X100  CPU {info['CPU']}  Linux {info['KERNEL']}  VLEN=256"
+          f"  Governor {info['GOVERNOR'] or 'unreported'}")
+    if runs[0].stats:
+        print("Per-call ns and paired scalar/RVV speedup, shown as median and MAD.")
+        for i, (path, run) in enumerate(zip(paths, runs), 1):
+            print(f"Run {i}: {path}")
+            table(run.stats)
+        if combined:
+            print(f"Across {len(runs)} runs: median and MAD of run medians")
+            table(combined)
+
+
+def manifest_digest(source):
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(65536), b""):
+        digest.update(block)
+    return digest.hexdigest()
 
 
 def self_test():
+    from unittest import TestCase
+
+    check = TestCase()
     commit = "a" * 40
+    manifest = b"f" * 64 + b"  check_rvv\n"
+    digest = hashlib.sha256(manifest).hexdigest()
+    check.assertEqual(manifest_digest(io.BytesIO(manifest)), digest)
     files = {
         "build-info.txt": f"Tiramisu {commit}\nHalide test fixture\n",
-        "report.txt": "MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n",
-        "check.log": "VLEN=256\nPASS: 3 RVV kernels\n",
+        "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n"
+                       f"MANIFEST_SHA256={digest}\n"),
+        "check.log": "VLEN=256\nPASS: 3 RVV kernels\nPASS: 3 RVV integer widths\n",
         "compare.log": "VLEN=256\nPASS: 6 GEMM variants\n",
     }
 
@@ -154,63 +222,87 @@ def self_test():
         buf.seek(0)
         return buf
 
-    def reject(key, value, expected=commit):
-        try:
-            verify(pack(**{key: value}), expected)
-        except ValueError:
-            return
-        raise AssertionError(f"accepted invalid fixture for {key}")
+    def reject(key, value):
+        check.assertRaises(ValueError, verify, pack(**{key: value}))
 
-    require(verify(pack(), commit.upper())[-1] == [], "verify fixture failed")
+    untimed = verify(pack(), commit.upper(), digest)
+    check.assertFalse(untimed.stats)
+    check.assertRaises(ValueError, verify, pack(), "b" * 40)
+    wrong = manifest_digest(io.BytesIO(manifest.rstrip()))
+    check.assertRaises(ValueError, verify, pack(), commit, wrong)
     reject("SHA256SUMS", "")
     reject("../report.txt", "")
-    reject("build-info.txt", files["build-info.txt"], "b" * 40)
+    reject("report.txt", files["report.txt"].split("MANIFEST_SHA256")[0])
+    reject("report.txt", files["report.txt"].replace(digest, "x" * 64))
     reject("check.log", files["check.log"].replace("256", "128"))
+    reject("check.log", "VLEN=256\nPASS: 3 RVV kernels\n")
     reject("samples.csv", "")
     files["report.txt"] = files["report.txt"].replace("verify", "benchmark")
-    reject("compare.log", files["compare.log"])
+    check.assertRaises(ValueError, verify, pack())
 
-    # Synthetic ratios have median 2, whereas the ratio of medians is 2.5.
-    lines = [HEADER]
-    for r, p, s, isa in order():
-        ns = ((2, 10, 20) if isa == "scalar" else (1, 8, 4))[r % 3]
-        lines.append(f"sample,{s},{isa},{r},{p},16,{16 * ns},{ns:.6f},,,5,256")
-    for s in SCHEDULES:
-        lines.append(f"summary,{s},scalar,,,,,,10.000000,8.000000,5,256")
-        lines.append(f"summary,{s},rvv,,,,,,4.000000,3.000000,5,256")
-    samples = "\n".join(lines) + "\n"
-    files["samples.csv"] = samples
-    require(verify(pack())[-1] == [(s, 10, 8, 4, 3, 2) for s in SCHEDULES],
-            "benchmark fixture failed")
+    # At scale 1 the paired median is 2, whereas the ratio of medians is 2.5.
+    def fixture(scale):
+        lines = [HEADER]
+        for r, p, s, isa in order():
+            ns = (2, 10, 20)[r % 3] * scale if isa == "scalar" else (1, 8, 4)[r % 3]
+            lines.append(f"sample,{s},{isa},{r},{p},16,{16 * ns},{ns:.6f},,,5,256")
+        for s in SCHEDULES:
+            lines.append(f"summary,{s},scalar,,,,,,{10 * scale:.6f},{8 * scale:.6f},5,256")
+            lines.append(f"summary,{s},rvv,,,,,,4.000000,3.000000,5,256")
+        return "\n".join(lines) + "\n"
+
+    samples = files["samples.csv"] = fixture(1)
+    run = verify(pack())
+    check.assertEqual(run.stats["plain"], ((10, 8), (4, 3), (2, 0.75)))
     reject("samples.csv", samples.replace(",5,256", ",4,256", 1))
     reject("samples.csv", samples.replace(",16,", ",15,", 1))
-    reject("samples.csv", samples.replace(lines[1], lines[2], 1))
+    reject("samples.csv", samples.replace("sample,plain,rvv", "sample,plain,scalar", 1))
     reject("samples.csv", samples.replace("8.000000,5,256", "9.000000,5,256", 1))
     reject("samples.csv", samples.replace("10.000000,,,", "11.000000,,,", 1))
+
+    again = verify(pack(**{"report.txt": files["report.txt"] + "UTC=later\n"}))
+    check.assertRaisesRegex(ValueError, "duplicate", combine, [run, again])
+    check.assertRaises(ValueError, combine, [run, untimed])
+    files["samples.csv"] = fixture(2)
+    second = verify(pack())
+    third = verify(pack(**{"samples.csv": fixture(5)}))
+    merged = combine([run, second, third])
+    check.assertEqual(merged["tiled"], [(20, 10), (4, 0), (4, 2)])
+    for key in ("COMMIT", "MANIFEST_SHA256", "CPU", "KERNEL", "GOVERNOR"):
+        other = second._replace(metadata={**second.metadata, key: "different"})
+        check.assertRaisesRegex(ValueError, key, combine, [run, other])
     print("PASS: X100 archive self-test (synthetic data only)")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", nargs="?", help="X100 result .tar.gz")
+    parser.add_argument("archives", nargs="*", help="one result .tar.gz or matching benchmark runs")
     parser.add_argument("--commit", help="require this full Tiramisu commit ID")
+    parser.add_argument("--manifest", metavar="PATH", help="original board package SHA256SUMS")
     parser.add_argument("--self-test", action="store_true", help="check in-memory fixtures")
     args = parser.parse_args()
     if args.self_test:
-        if args.archive or args.commit is not None:
+        if args.archives or args.commit is not None or args.manifest is not None:
             parser.error("--self-test must be used alone")
         self_test()
         return
-    if not args.archive:
+    if not args.archives:
         parser.error("provide a result archive or use --self-test")
     if args.commit is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", args.commit):
         parser.error("--commit requires 40 hexadecimal digits")
     try:
-        with open(args.archive, "rb") as source:
-            record = verify(source, args.commit)
+        digest = None
+        if args.manifest is not None:
+            with open(args.manifest, "rb") as source:
+                digest = manifest_digest(source)
+        runs = []
+        for path in args.archives:
+            with open(path, "rb") as source:
+                runs.append(verify(source, args.commit, digest))
+        combined = combine(runs)
     except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error, csv.Error) as exc:
         parser.exit(1, f"Invalid X100 result: {exc}\n")
-    report(record)
+    report(args.archives, runs, combined, digest is not None)
 
 
 if __name__ == "__main__":

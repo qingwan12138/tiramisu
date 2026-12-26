@@ -30,6 +30,13 @@ for isa in scalar rvv; do
             echo "Unexpected vector code in the scalar baseline $name" >&2
             exit 1
         fi
+        symbols=$(riscv64-linux-gnu-nm -g --defined-only "$name.o")
+        if [[ $name == gemm_plain_scalar ]]; then
+            grep -Eq ' halide_malloc$' <<< "$symbols"
+        elif grep -Eq ' halide_malloc$' <<< "$symbols"; then
+            echo "Only gemm_plain_scalar should define the shared runtime" >&2
+            exit 1
+        fi
         objects+=("$name.o")
     done
 done
