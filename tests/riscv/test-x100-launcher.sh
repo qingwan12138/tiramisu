@@ -66,7 +66,7 @@ grep -F 'Cannot read' fixture/stderr
 echo 'Name: fixture' > fixture/status
 expect_exit 1
 grep -F 'Missing Cpus_allowed_list' fixture/stderr
-for invalid in '' '4,' ',4' '3,,4' '4-2' '3-4-5' '3 4' '3:x' '4,999999999999999999999'; do
+for invalid in '' '4,' ',4' '3,,4' '3,3' '0-4,3' '4-2' '3-4-5' '3 4' '3:x' '4,999999999999999999999'; do
     set_affinity_list "$invalid"
     expect_exit 1 --probe
     grep -Fq 'Invalid Cpus_allowed_list' fixture/stderr
@@ -83,6 +83,9 @@ set_affinity_list 3
 expect_exit 0 --probe 3
 grep -Fx 'CPU 3: eligible X100' fixture/stdout
 [[ $(<fixture/affinity.log) == '3 true' ]]
+set_affinity_list '0-2'
+expect_exit 77
+[[ $(<fixture/affinity.log) == '2 true' ]]
 set_affinity_list '0-2,4,6-8'
 expect_exit 77 0
 expect_exit 77 1
@@ -95,6 +98,7 @@ expect_exit 77 --benchmark 3
 expect_exit 77 --probe 3
 [[ ! -s fixture/affinity.log ]]
 expect_exit 77 --probe 9
+grep -F 'CPU 9 is absent from Linux sysfs' fixture/stderr
 expect_exit 0 --probe
 grep -Fx 'Cpus_allowed_list=0-2,4,6-8' fixture/stdout
 grep -Fx 'CPU 0: offline or unreadable online state' fixture/stdout

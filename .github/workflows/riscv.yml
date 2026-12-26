@@ -119,6 +119,9 @@ jobs:
       - name: Prepare the portable K3 kit and check the archive before deployment
         if: matrix.profile == 'x100'
         run: bash tests/riscv/prepare-k3.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz build/rvv-x100/ready
+      - name: Verify the host-to-board flow offline with the unmodified portable kit
+        if: matrix.profile == 'x100'
+        run: bash tests/riscv/test-k3-kit.sh build/rvv-x100/ready
       - name: Save X100 kernels, instruction evidence and correctness executable
         if: matrix.profile == 'x100'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

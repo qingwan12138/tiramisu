@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Test the exact kit and the SSH data flow offline. No network, real board,
+# clocks or credentials. Simulate only the transport and machine inventory.
+set -euo pipefail
+kit=$(realpath "$1")
+commit=$(git rev-parse HEAD)
+cd "$(mktemp -d)"
+mkdir bin board 'kit with spaces'
+cp "$kit"/* 'kit with spaces/'
+export K3_FIXTURE="$PWD/board"
+export PATH="$PWD/bin:$PATH"
+cat > bin/ssh <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ " $* " == *" -oBatchMode=yes "* && " $* " == *" -oStrictHostKeyChecking=yes "* ]]
+[[ " $* " == *" -oClearAllForwardings=yes "* && ${@: -2:1} == k3-fixture ]]
+cd "$K3_FIXTURE"
+cmd=${!#}
+[[ $cmd == 'umask 077 && mkdir k3-x100-'* || $cmd == 'head -c 2097153 k3-x100-'* ]]
+[[ $cmd != *--benchmark* ]]
+uname() {
+    case $1 in -m) echo riscv64 ;; -r) echo fixture-only ;; *) return 1 ;; esac
+}
+taskset() {
+    [[ $1 == -c && $2 == 4 ]] || return 1
+    shift 2
+    [[ $1 != true ]] || return 0
+    [[ $# == 1 ]] || return 1
+    qemu-riscv64 -cpu rv64,v=true,vext_spec=v1.0,vlen=256,elen=64 "$1"
+}
+bash() {
+    local file=$1
+    shift
+    if [[ $file == */run-x100.sh ]]; then
+        local work=${file%/*}
+        mkdir -p "$work/mock/cpu4/of_node"
+        printf 'Cpus_allowed_list:\t4\n' > "$work/mock/status"
+        printf 'spacemit,x100\0riscv\0' > "$work/mock/cpu4/of_node/compatible"
+        # Redirect the two system paths only in a separate test copy.
+        sed -e 's|/sys/devices/system/cpu/|./mock/|g' \
+            -e 's|/proc/self/status|./mock/status|g' "$file" > "$work/mock-run.sh"
+        file="$work/mock-run.sh"
+    fi
+    command bash "$file" "$@"
+}
+export -f uname taskset bash
+exec /bin/bash -c "$cmd"
+STUB
+chmod +x bin/ssh
+cd 'kit with spaces'
+expect() {
+    local expected=$1 rc=0
+    shift
+    "$@" || rc=$?
+    if [[ $rc != "$expected" ]]; then
+        echo "Expected exit $expected, got $rc for $*" >&2
+        exit 1
+    fi
+}
+digest=$(sha256sum K3-SHA256SUMS)
+python3 k3.py --check --commit "$commit" --digest "${digest%% *}"
+expect 1 python3 k3.py --check --commit bad
+expect 1 python3 k3.py --check --digest bad
+expect 1 python3 k3.py --ssh user@unknown
+expect 1 python3 k3.py --ssh k3-fixture --cpu invalid
+expect 77 bash k3.sh
+python3 k3.py --ssh k3-fixture --probe
+expect 77 python3 k3.py --ssh k3-fixture --cpu 2
+python3 k3.py --ssh k3-fixture --cpu 4
+results=(k3-x100-*-results.tar.gz)
+[[ ${#results[@]} == 1 && -s ${results[0]} ]]
+python3 k3.py --report "${results[0]}"
+# Corruption must be rejected by both launchers before any transfer or run.
+echo changed >> X100-SHA256SUMS
+expect 1 python3 k3.py --check
+expect 1 bash k3.sh --check
+echo "PASS: portable kit, offline SSH fixture and host result validation"
