@@ -9,6 +9,15 @@ cd "$3"
 qemu=${QEMU_RISCV64:-qemu-riscv64}
 cxx=${RISCV_CXX:-riscv64-linux-gnu-g++}
 objdump=${LLVM_OBJDUMP:-llvm-objdump-14}
+# Exercise disabled Linux per-thread policy even on QEMU versions that do
+# not emulate PR_RISCV_V_GET_CONTROL. Only this fixture wraps libc queries.
+"$cxx" -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I"$src/../../include" \
+    "$src/rvv_probe_test.cpp" -Wl,--wrap=getauxval,--wrap=prctl -o check_probe
+"$qemu" -cpu rv64,v=false ./check_probe 0
+for bits in 128 256 512; do
+    "$qemu" -cpu "rv64,v=true,vext_spec=v1.0,vlen=$bits,elen=64" ./check_probe "$bits"
+done
+
 # Prevent a caller's LLVM options from silently disabling fixed vector lowering.
 (
     ulimit -c 0

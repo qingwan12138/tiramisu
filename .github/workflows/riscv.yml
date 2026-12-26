@@ -177,6 +177,26 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  ssh-kit:
+    name: Check transfer over isolated OpenSSH pipes
+    needs: aot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: x100-rvv1p0-vlen256
+          path: build/ready
+      - name: Install QEMU user mode in the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Run the published client with a temporary SSH identity and simulated X100 inventory
+        run: bash tests/riscv/test-k3-kit.sh build/ready --openssh
+
   windows-kit:
     name: Check the published kit on Windows
     needs: aot

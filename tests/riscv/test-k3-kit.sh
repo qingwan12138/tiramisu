@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
-# Test the exact kit and the SSH data flow offline. No network, real board,
-# clocks or credentials. Simulate only the transport and machine inventory.
+# Test the exact kit with a simulated machine inventory. Exercise the
+# transport with a stub or isolated OpenSSH pipes, never a real board.
 set -euo pipefail
 kit=$(realpath "$1")
+src=$(cd "$(dirname "$0")" && pwd)
 commit=$(git rev-parse HEAD)
-cd "$(mktemp -d)"
+cd "$(mktemp -d "${RUNNER_TEMP:-/tmp}/k3-transport-XXXXXXXX")"
 mkdir bin board 'kit with spaces'
 cp "$kit"/* 'kit with spaces/'
-export K3_FIXTURE="$PWD/board"
-export PATH="$PWD/bin:$PATH"
-cat > bin/ssh <<'STUB'
+cat > bin/session <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ " $* " == *" -oBatchMode=yes "* && " $* " == *" -oStrictHostKeyChecking=yes "* ]]
-[[ " $* " == *" -oClearAllForwardings=yes "* && ${@: -2:1} == k3-fixture ]]
-cd "$K3_FIXTURE"
-cmd=${!#}
+cd "$(dirname "$0")/../board"
+cmd=$SSH_ORIGINAL_COMMAND
 [[ $cmd == 'umask 077 && mkdir k3-x100-'* || $cmd == 'head -c 2097153 k3-x100-'* ]]
 [[ $cmd != *--benchmark* ]]
 uname() {
@@ -46,7 +43,21 @@ bash() {
 export -f uname taskset bash
 exec /bin/bash -c "$cmd"
 STUB
+chmod +x bin/session
+if [[ ${2:-} == --openssh ]]; then
+    bash "$src/test-k3-openssh.sh"
+else
+    cat > bin/ssh <<'CLIENT'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ " $* " == *" -oBatchMode=yes "* && " $* " == *" -oStrictHostKeyChecking=yes "* ]]
+[[ " $* " == *" -oClearAllForwardings=yes "* && ${@: -2:1} == k3-fixture ]]
+export SSH_ORIGINAL_COMMAND=${!#}
+exec "$(dirname "$0")/session"
+CLIENT
+fi
 chmod +x bin/ssh
+export PATH="$PWD/bin:$PATH"
 cd 'kit with spaces'
 expect() {
     local expected=$1 rc=0
@@ -80,4 +91,4 @@ expect 1 python3 report-x100.py "${results[0]}" --mode benchmark
 echo changed >> X100-SHA256SUMS
 expect 1 python3 k3.py --check
 expect 1 bash k3.sh --check
-echo "PASS: portable kit, offline SSH fixture and host result validation"
+echo "PASS: portable kit, ${2:-offline stub} and host result validation"
