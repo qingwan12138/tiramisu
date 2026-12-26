@@ -134,27 +134,9 @@ bool check_plan() {
     return s.median == (rounds + 1) / 2.0 && s.mad == rounds / 4.0;
 }
 
-int benchmark(Matrices &m, int cpu, unsigned bits) {
-    using Clock = std::chrono::steady_clock;
-    for (const auto &v : variants)
-        for (int i = 0; i < 3; ++i) m.run(v);
+using Batches = std::array<std::array<long long, count>, rounds>;
 
-    long long elapsed[rounds][count];
-    for (int r = 0; r < rounds; ++r) {
-        for (int p = 0; p < count; ++p) {
-            const auto &v = variants[variant_at(r, p)];
-            const auto start = Clock::now();
-            for (int i = 0; i < calls; ++i) m.run(v);
-            const auto delta = Clock::now() - start;
-            elapsed[r][p] = std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count();
-            if (pinned_cpu() != cpu || elapsed[r][p] <= 0) {
-                std::fputs("FAIL: changed CPU affinity or invalid elapsed time\n", stderr);
-                return 1;
-            }
-        }
-    }
-
-    // Defer all output and statistics until the last batch has finished.
+void write_csv(const Batches &elapsed, int cpu, unsigned bits) {
     std::puts("kind,schedule,isa,round,position,calls,elapsed_ns,ns_per_call,median_ns,mad_ns,cpu,vlen_bits");
     Samples samples[count]{};
     for (int r = 0; r < rounds; ++r) {
@@ -171,10 +153,44 @@ int benchmark(Matrices &m, int cpu, unsigned bits) {
         std::printf("summary,%s,%s,,,,,,%.6f,%.6f,%d,%u\n", variants[id].schedule,
                     variants[id].isa, s.median, s.mad, cpu, bits);
     }
-    return 0;
 }
 
 }  // namespace
+
+#ifdef TIRAMISU_TEST_X100_CSV
+// CI builds a separate entry point without the benchmark or its clock reads.
+int main() {
+    Batches elapsed;
+    for (int r = 0; r < rounds; ++r)
+        for (int p = 0; p < count; ++p)
+            elapsed[r][p] = (1LL << 32) + 100 * r + (r + 1) * (p + 1);
+    write_csv(elapsed, 5, 256);
+}
+#else
+static int benchmark(Matrices &m, int cpu, unsigned bits) {
+    using Clock = std::chrono::steady_clock;
+    for (const auto &v : variants)
+        for (int i = 0; i < 3; ++i) m.run(v);
+
+    Batches elapsed;
+    for (int r = 0; r < rounds; ++r) {
+        for (int p = 0; p < count; ++p) {
+            const auto &v = variants[variant_at(r, p)];
+            const auto start = Clock::now();
+            for (int i = 0; i < calls; ++i) m.run(v);
+            const auto delta = Clock::now() - start;
+            elapsed[r][p] = std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count();
+            if (pinned_cpu() != cpu || elapsed[r][p] <= 0) {
+                std::fputs("FAIL: changed CPU affinity or invalid elapsed time\n", stderr);
+                return 1;
+            }
+        }
+    }
+
+    // Defer all output and statistics until the last batch has finished.
+    write_csv(elapsed, cpu, bits);
+    return 0;
+}
 
 int main(int argc, char **argv) {
     const bool measure = argc == 2 && std::strcmp(argv[1], "--benchmark") == 0;
@@ -201,3 +217,4 @@ int main(int argc, char **argv) {
                  vector ? "PASS: 6 GEMM variants" : "PASS: 3 scalar GEMM variants");
     return measure ? benchmark(m, cpu, bits) : 0;
 }
+#endif

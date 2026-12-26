@@ -137,6 +137,8 @@ taskset -c "$cpu" ./check_rvv_types 2>&1 | tee -a "$result/check.log" ||
     fail "check_rvv_types failed. Inspect $result/check.log." "$?"
 grep -Fxq 'PASS: 3 RVV integer widths' "$result/check.log" ||
     fail "Missing RVV integer width success marker. Inspect $result/check.log."
+grep -Fxq 'Integer VLEN=256' "$result/check.log" ||
+    fail "Integer kernels did not confirm VLEN=256. Inspect $result/check.log." 77
 
 files=(build-info.txt report.txt check.log compare.log)
 if [[ $mode == benchmark ]]; then

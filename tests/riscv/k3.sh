@@ -3,10 +3,11 @@
 set -euo pipefail
 export LC_ALL=C
 umask 077
-cd "$(dirname "$0")"
-for tool in sha256sum tar gzip mktemp uname; do
+unset CDPATH
+for tool in sha256sum tar gzip mktemp uname dirname; do
     command -v "$tool" >/dev/null || { echo "Missing command: $tool" >&2; exit 127; }
 done
+cd -- "$(dirname -- "$0")"
 archive=x100-rvv1p0-vlen256.tar.gz
 files=(K3-COMMIT.txt X100-SHA256SUMS k3.sh k3.py report-x100.py HANDOFF.zh-CN.md "$archive")
 actual=$(sha256sum "${files[@]}")
@@ -35,4 +36,6 @@ bash "$work/run-x100.sh" "$@"
 if [[ ${1:-} == --probe ]]; then exit 0; fi
 results=("$work"/x100-results-*.tar.gz)
 [[ ${#results[@]} == 1 && -s ${results[0]} ]] || { echo "Expected one result archive." >&2; exit 1; }
+sum=$(sha256sum "${results[0]}")
+echo "K3_RESULT_SHA256=${sum%% *}"
 echo "K3_RESULT=${results[0]}"

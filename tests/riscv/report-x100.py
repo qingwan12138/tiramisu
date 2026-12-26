@@ -134,12 +134,12 @@ def verify(source, expected_commit=None, expected_manifest=None):
     require(mode in ("verify", "benchmark"), "unknown mode")
     require(("samples.csv" in files) == (mode == "benchmark"), "mode and samples.csv disagree")
     expected = {
-        "check.log": ["VLEN=256", "PASS: 3 RVV kernels", "PASS: 3 RVV integer widths"],
+        "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels", "PASS: 3 RVV integer widths"],
         "compare.log": ["VLEN=256", "PASS: 6 GEMM variants"],
     }
     for name, success in expected.items():
         status = [line for line in files[name].splitlines()
-                  if line.startswith(("VLEN=", "PASS:", "FAIL", "SKIP"))]
+                  if line.startswith(("VLEN=", "Integer VLEN=", "PASS:", "FAIL", "SKIP"))]
         require(sorted(status) == sorted(success), f"invalid {name}")
     metadata = dict(COMMIT=commit, MANIFEST_SHA256=manifest, CPU=cpu, KERNEL=kernel,
                     MODE=mode, GOVERNOR=governor)
@@ -206,7 +206,7 @@ def self_test():
         "build-info.txt": f"Tiramisu {commit}\nHalide test fixture\n",
         "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n"
                        f"MANIFEST_SHA256={digest}\n"),
-        "check.log": "VLEN=256\nPASS: 3 RVV kernels\nPASS: 3 RVV integer widths\n",
+        "check.log": "VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n",
         "compare.log": "VLEN=256\nPASS: 6 GEMM variants\n",
     }
 
@@ -235,6 +235,7 @@ def self_test():
     reject("report.txt", files["report.txt"].split("MANIFEST_SHA256")[0])
     reject("report.txt", files["report.txt"].replace(digest, "x" * 64))
     reject("check.log", files["check.log"].replace("256", "128"))
+    reject("check.log", files["check.log"].replace("Integer VLEN=256", "Integer VLEN=512"))
     reject("check.log", "VLEN=256\nPASS: 3 RVV kernels\n")
     reject("samples.csv", "")
     files["report.txt"] = files["report.txt"].replace("verify", "benchmark")
@@ -279,10 +280,12 @@ def main():
     parser.add_argument("archives", nargs="*", help="one result .tar.gz or matching benchmark runs")
     parser.add_argument("--commit", help="require this full Tiramisu commit ID")
     parser.add_argument("--manifest", metavar="PATH", help="original board package SHA256SUMS")
+    parser.add_argument("--cpu", help="require this Linux CPU number")
+    parser.add_argument("--mode", choices=("verify", "benchmark"), help="require this run mode")
     parser.add_argument("--self-test", action="store_true", help="check in-memory fixtures")
     args = parser.parse_args()
     if args.self_test:
-        if args.archives or args.commit is not None or args.manifest is not None:
+        if args.archives or any(v is not None for v in (args.commit, args.manifest, args.cpu, args.mode)):
             parser.error("--self-test must be used alone")
         self_test()
         return
@@ -298,7 +301,10 @@ def main():
         runs = []
         for path in args.archives:
             with open(path, "rb") as source:
-                runs.append(verify(source, args.commit, digest))
+                run = verify(source, args.commit, digest)
+            require(args.cpu is None or run.metadata["CPU"] == args.cpu, "requested CPU mismatch")
+            require(args.mode is None or run.metadata["MODE"] == args.mode, "requested mode mismatch")
+            runs.append(run)
         combined = combine(runs)
     except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error, csv.Error) as exc:
         parser.exit(1, f"Invalid X100 result: {exc}\n")

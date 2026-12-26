@@ -1,26 +1,35 @@
-# 在另一台电脑上接手 Tiramisu 的 K3 X100 验收
+# Tiramisu · SpacemiT K3 X100 上机指南
 
-这条工作线使用 [qingwan12138/tiramisu 的 riscv 分支](https://github.com/qingwan12138/tiramisu/tree/riscv)。编译在 x86-64 Linux 上完成，板端只运行生成的 RV64 Linux 程序。另一台电脑只需能把文件传到板子并取回结果。开发板上无需安装 Codex、Tiramisu、LLVM 或 Python。
+这份交接包直接面向 K3 的 X100 核。主机负责编译和分析，板端只需要 RV64 Linux、Bash、GNU Coreutils、tar、gzip、grep 和 util-linux 的 taskset。板子上无需安装 Codex、Python、LLVM 或 Tiramisu。
 
-## 给接手的 Codex
+## 快速开始
 
-> 请读完本文件。仅在独立目录中工作，记录当前提交，确认用户指定的 K3 连接和可用时间。先执行默认正确性验收，取回并校验结果包，给出 CPU、VLEN、提交和各项结果。若运行环境不符合要求，请保留日志并说明原因。只有确认板子空闲且允许计时后，再在同一颗 X100 核上做独立的性能测量。不要操作其他项目、虚拟机、计时实验、全局依赖或已有网络转发。不要把连接信息和实测数据上传到公开仓库。
+从可信来源取得完整的 `x100-rvv1p0-vlen256` 产物。解开外层 ZIP，保留其中 8 个文件，内层 `.tar.gz` 不用手动解压。两种运行方式任选其一。默认只验收正确性。
 
-## 进度和剩余工作
-
-| 阶段 | 已有能力 | 还需确认 |
+| 场景 | 在哪里运行 | 命令 |
 | --- | --- | --- |
-| 1. 原生 AOT | RV64GC、LP64D，保留 x86 接口，提供单线程向量加、GEMM、2mm | 后续改动继续跑两套回归 |
-| 2. X100 向量化 | RVV 1.0、Zvl256b，按结果类型选宽度，支持交换、分块和展开组合 | CI 的 QEMU 和反汇编只证明模拟环境下的功能与指令 |
-| 3. K3 真机 | 提供离线包、核心筛选、能力检测和结果校验 | 需要真实 K3 的验收包 |
-| 4. 性能 | 提供同核、成对、分轮的 FP32 GEMM 测量程序 | 需要独占时段、重复实测和退化分析 |
-| 5. 维护 | 锁定 Halide，隔离 LLVM 13 与 LLVM 14，验证无 V 和短向量机器的标量路径 | 持续扩大形状、类型、系统版本与真机回归覆盖 |
+| 不联网，检查整包 | 电脑上的解压目录 | `python3 k3.py --check` |
+| 已有受信任的 K3 SSH 别名 | 同一目录 | `python3 k3.py --ssh k3-x100` |
+| 离线复制整个目录 | K3 上可写、可执行的新目录 | `bash k3.sh` |
+| 核对取回的结果 | 电脑上的解压目录 | `python3 k3.py --report 结果包.tar.gz` |
 
-当前以 X100 为第一目标。暂不把厂商扩展、板端自举、PSES 集成或其他芯片调优算入这次验收。
+主机需要 Python 3.9 或更高版本，仅用标准库。Windows 可把 `python3` 换成 `py -3`。连接别名 `k3-x100` 只是示例。主机必须能使用 OpenSSH 直接登录这个已核实身份的目标。请勿在对话、脚本或 Git 仓库中保存口令或私钥。
 
-## 1. 在有板端连接的电脑上取包
+## 给另一台电脑上的 Codex
 
-已有随附的 `x100-rvv1p0-vlen256.tar.gz` 时可直接使用，保存它对应的完整提交号。需要从仓库开始时，在新的工作目录运行以下命令。下载前确认当前提交的两项托管检查均成功。
+> 从 [qingwan12138/tiramisu 的 riscv 分支](https://github.com/qingwan12138/tiramisu/tree/riscv) 接手。只用独立目录和用户指定的 K3，记录版本，先离线校验，再探测核心并执行默认验收，取回结果后核对清单、提交、CPU、VLEN 和各项结果。仅在板子空闲且允许计时的时段，在同一颗 X100 核上测量。保留原始结果和诊断。不要操作其他项目、虚拟机、现有实验、全局依赖或已有转发。不要把连接信息和实测数据上传到公开仓库。
+
+| 阶段 | 已准备 | 上机后需要的证据 |
+| --- | --- | --- |
+| 1. 原生 AOT | RV64GC、LP64D，原有 x86 回归，向量加、GEMM、2mm | 实际运行环境与发布的 ABI 匹配 |
+| 2. X100 向量化 | RVV 1.0、Zvl256b，按类型选宽度，交换、分块和展开 | 真机结果与参考实现一致 |
+| 3. 真机验收 | 设备树、亲和性、线程能力、保护性退出和离线报告 | 真机生成的 `verify` 包 |
+| 4. 性能 | 同核标量与 RVV 对照，批次轮换、原始数据、配对统计 | 多个独立的真机 `benchmark` 包，记录波动和退化 |
+| 5. 维护 | 隔离工具链、安装验证、短向量标量回退、托管回归 | 根据实际系统版本与性能结果选择参数并建立板端基线 |
+
+## 取得相同版本并核对来源
+
+已有可信副本可以跳过下载。需要从仓库开始时，在独立的工作目录执行以下命令。确认标量、X100 与 Windows 交接检查全部通过。若分支已前进，可以使用交接时固定的 40 位提交号替换下方查询。
 
 ```sh
 git clone --single-branch --branch riscv https://github.com/qingwan12138/tiramisu.git tiramisu-x100
@@ -29,52 +38,79 @@ git rev-parse HEAD
 gh run list --repo qingwan12138/tiramisu --branch riscv --workflow riscv.yml --event push --commit "$(git rev-parse HEAD)" --status success --limit 1 --json databaseId,headSha,url
 ```
 
-把下面的 `RUN_ID` 替换成上一步返回的数字 `databaseId`。也可在 [Actions](https://github.com/qingwan12138/tiramisu/actions/workflows/riscv.yml?query=branch%3Ariscv) 选择相同提交的成功记录，下载并解开名为 `x100-rvv1p0-vlen256` 的外层 ZIP。
+把 `RUN_ID` 换成返回的数字 `databaseId`。也可以从 [Actions](https://github.com/qingwan12138/tiramisu/actions/workflows/riscv.yml?query=branch%3Ariscv) 选择同一提交下载。产物有保存期限，建议保留完整副本。过期后可在独立的 x86-64 Linux 环境按[构建说明](https://github.com/qingwan12138/tiramisu/blob/riscv/tests/riscv/X100.md)重建。
 
 ```sh
 gh run download RUN_ID --repo qingwan12138/tiramisu --name x100-rvv1p0-vlen256 --dir board-package
+cd board-package
 ```
 
-托管产物有保存期限。若已过期，可从已保存的副本取包，或按 [X100 构建说明](X100.md) 在隔离的 Linux 主机上重建。不要在正在做计时实验的机器上编译。源代码中的 `tests/riscv/rvv_generator.cpp` 是调度示例，`utils/rvv/halide14-x100.patch` 仅应用于独立导出的 Halide 源码。
-
-## 2. 在板子上先验证正确性
-
-使用用户已有且授权的传输方式，例如局域网 SSH 或移动存储。将压缩包放到 K3 上新建的可执行目录，先对照 Actions 日志末尾或提供者给出的 SHA-256，再解压。板端需要 Bash、GNU Coreutils、tar、gzip 和 taskset。
-
-```bash
-sha256sum x100-rvv1p0-vlen256.tar.gz
-tar -xzf x100-rvv1p0-vlen256.tar.gz
-head -n 1 build-info.txt
-sha256sum -c --quiet SHA256SUMS
-bash run-x100.sh
-```
-
-`build-info.txt` 首行必须对应要测的提交。脚本只选择设备树标为 `spacemit,x100`、在线且允许绑核的 CPU。传入 Linux CPU 编号可指定其中一颗，例如 `bash run-x100.sh 4` 仅在 CPU 4 已确认可用时运行。它只改变子进程的亲和性，不改频率、电源策略或系统配置。
-
-成功时需要看到 `VLEN=256`、`PASS: 3 RVV kernels`、`PASS: 6 GEMM variants`，并得到 `x100-results-XXXXXXXX.tar.gz`。请把压缩包及其 SHA-256 原样取回。脚本不会自动上传任何内容。
-
-- 退出 77 代表核心或向量能力未通过检查。查看 Linux 设备树、在线状态、允许的 CPU 范围和线程 V 状态。不要跳过检测后把结果当作 X100 验收。
-- 其他非零退出表示参数、环境、完整性或数值检查失败。保留终端输出和已生成的日志目录，排除问题后重新运行。
-- 只想诊断普通 RV64 主机时，可在校验文件后运行 `HL_NUM_THREADS=1 ./x100_compare`。无可用 V 或 VLEN 小于 256 时只调用三个标量内核。此路径不确认核心型号。
-
-## 3. 在接手电脑上核验
-
-从已检出的仓库根目录执行，Python 3.9 或更高版本即可。把 `RESULT.tar.gz` 换成实际结果包路径。如果分支已经前进，用验收开始时记录的 40 位提交号替换命令中的提交查询。离线包也带有同一个 `report-x100.py`。
+在执行前，用已核实的提交号和 Actions 中 **Prepare the portable K3 kit** 步骤打印的 `K3-SHA256SUMS SHA-256` 核对。该值是清单文件的摘要，和外层 ZIP 或内层 tar.gz 的摘要不同。在 PowerShell 可先用 `Get-FileHash .\K3-SHA256SUMS` 核对。下面两个占位符要换成实际值。
 
 ```sh
-python3 tests/riscv/report-x100.py RESULT.tar.gz --commit "$(git rev-parse HEAD)"
+python3 k3.py --check --commit FULL_COMMIT --digest KIT_DIGEST
 ```
 
-工具检查清单、文件内容、提交、CPU、VLEN 和通过标记。校验和可发现损坏，无法独立证明物理设备来源。结果中 `report.txt` 的 `MANIFEST_SHA256` 可与原始板端包的 `sha256sum SHA256SUMS` 对照。不要将模拟运行输出、合成样本或退出 77 记作真机通过。
+此检查不会联网。两个入口都会检查整包、内层清单与提交是否相符。校验和用于排查文件损坏和版本混用，物理设备来源需要单独确认。
 
-## 4. 仅在板子空闲时做性能对照
+## 从电脑运行
 
-默认验收不计时。先确认没有其他实验占用板子，并使用前一步成功的同一颗核。把下例中的 `CPU_NUMBER` 换成已记录的数字。
+仅使用用户已授权的具体 SSH 别名。电脑当前目录必须可写，板端登录目录需要可写、可执行。非交互式 SSH 启动脚本不应向标准输出打印欢迎信息，以免污染传输的压缩包。脚本使用现有主机密钥记录和非交互登录，禁止转发和复用现有控制连接，不修改 SSH 配置。每次都在板端登录目录下新建 `k3-x100-随机值`，不覆盖旧数据。主机不需要管理员权限。
+
+```sh
+python3 k3.py --ssh k3-x100 --probe
+python3 k3.py --ssh k3-x100
+```
+
+需要锁定给定版本时，可以在 `--ssh` 和 `--report` 命令后继续传入相同的 `--commit` 和 `--digest`。探测只列出符合条件的核及排除原因。实际验收会在允许使用的 CPU 范围中筛选在线、可绑定、设备树含 `spacemit,x100` 的核心。可追加 `--cpu 4` 指定核，仅在探测确认 CPU 4 可用时这样做。脚本只给子进程绑核，不改变频率或电源策略。主机自动取回一个 `k3-x100-*-results.tar.gz`，并检查其构建清单与提交。若连接中断，按输出的板端目录找回日志，失败时不要将残缺结果当成通过。
+
+## 直接在板上运行
+
+将整套 8 个文件按原样复制到 K3 上的新目录。建议在本地 Linux 文件系统上解压，避免不可执行的挂载点或行尾被转换。进入该目录后运行以下命令。
 
 ```bash
-bash run-x100.sh --benchmark CPU_NUMBER
+bash k3.sh --check
+bash k3.sh --probe
+bash k3.sh
 ```
 
-取回新的结果包，按第 3 步校验。包内保留 `samples.csv`。每个版本执行相同的 64×64×64 FP32 矩阵乘，从零初始化输出。三组调度分别为连续列访问、4×4 行与归约维分块、相同分块再显式展开内层归约。每组都有标量和 RVV 版本，先核对数值，再各预热 3 次。24 轮交替先后，每批 16 次调用。报告给出每次调用的纳秒中位数、绝对中位差，以及各轮标量时间除以 RVV 时间所得比值的中位数。
+指定 CPU 时把编号放在最后，如 `bash k3.sh 4`。每次使用新目录。记下最后打印的 `K3_RESULT=` 路径，把对应的压缩包原样带回电脑后执行 `python3 k3.py --report 结果包.tar.gz`。工具会自动使用原始 `X100-SHA256SUMS` 和 `K3-COMMIT.txt` 检查结果。压缩包不必解开，不会自动上传。
 
-保存多次独立运行的原始包、系统内核版本和 CPU 编号。比较相同提交、相同核心与相同环境下的结果。若波动大或 RVV 变慢，先检查负载、频率策略、访存和实际指令。这个固定形状的结果不能直接外推到其他规模或算子。不要用 QEMU 推断性能。
+## 判断是否通过
+
+验收需要退出码 0、完整结果包和以下标记。三类检查分别覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法、三组 FP32 GEMM 的标量与 RVV 对照。
+
+```text
+VLEN=256
+PASS: 3 RVV kernels
+Integer VLEN=256
+PASS: 3 RVV integer widths
+PASS: 6 GEMM variants
+```
+
+- 退出 77 表示不满足核心或向量条件。检查 Linux 设备树、CPU 在线状态、继承的 CPU 允许列表、Linux V 状态与 VLEN。不要绕过保护来宣称真机通过。
+- 退出 127 表示缺少工具，退出 2 表示用法错误。遇到其他错误请保留终端输出和日志，检查包摘要、执行权限和首个报错。SSH 登录失败时可改用离线方案。
+- 只需排查普通 RV64 主机时，可在已经验证的内层工作目录运行 `HL_NUM_THREADS=1 ./x100_compare`。无可用 V 或 VLEN 小于 256 时仅运行标量版本，不能用于确认核心型号。
+- QEMU、模拟的 CPU 列表和合成 CSV 都只用于功能检查。它们没有提供任何 K3 实测性能数据。
+
+## 在空闲板子上测量
+
+先通过默认验收。确认板端没有其他实验在运行，将 `CPU_NUMBER` 换成上一步记录的可用编号。选用一种方式，主机模式和离线模式不要同时运行。
+
+```sh
+python3 k3.py --ssh k3-x100 --benchmark --cpu CPU_NUMBER --repeat 3
+```
+
+```bash
+bash k3.sh --benchmark CPU_NUMBER
+```
+
+程序在同一颗核心上对比 64×64×64 FP32 GEMM，输出每次从零初始化。三种调度分别是连续列访问、4×4 行与归约维分块、同样分块再显式展开内层归约。LLVM 也可能自动展开。每版先校验两次，再各预热 3 次。24 轮内标量与 RVV 交替先后，每批 16 次调用，测量结束后写入 `samples.csv`。
+
+主机命令中的 `--repeat 3` 会在同一颗指定核心上依次独立运行 3 次，每次重新校验，分别取回并自动联合分析。离线命令每次运行一次。保留每个结果包。在电脑上联合分析同一构建和运行条件的多次结果。
+
+```sh
+python3 k3.py --report 第一次.tar.gz 第二次.tar.gz 第三次.tar.gz
+```
+
+报告给出每次调用的纳秒中位数、绝对中位差，以及同轮标量时间除以 RVV 时间所得比值的中位数。大于 1 表示该计划下 RVV 更快。跨次汇总对每次结果等权。若波动大或性能下降，先检查负载、频率策略、缓存和实际指令。固定规模的结果不外推到其他形状或算子。

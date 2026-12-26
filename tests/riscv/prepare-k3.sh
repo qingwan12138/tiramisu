@@ -7,6 +7,10 @@ archive=$(realpath "$1")
 dest=$2
 mkdir -p "$dest"
 dest=$(realpath "$dest")
+if [[ -n $(find "$dest" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+    echo "Choose an empty directory for the portable kit." >&2
+    exit 1
+fi
 git -C "$root" rev-parse HEAD > "$dest/K3-COMMIT.txt"
 tar -xOzf "$archive" SHA256SUMS > "$dest/X100-SHA256SUMS"
 cp "$root"/tests/riscv/{k3.sh,k3.py,report-x100.py,HANDOFF.zh-CN.md} "$archive" "$dest/"

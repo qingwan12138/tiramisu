@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ARCHIVE = "x100-rvv1p0-vlen256.tar.gz"
@@ -26,13 +27,13 @@ def check_kit(expected_commit, expected_digest):
             raise ValueError("Missing regular kit file: " + name)
         files[name] = path.read_bytes()
     digest = sha256(files["K3-SHA256SUMS"]).hexdigest()
-    if expected_digest and digest != expected_digest.lower():
+    if expected_digest is not None and digest != expected_digest.lower():
         raise ValueError("The kit does not match the supplied SHA-256")
     actual = "".join(f"{sha256(files[name]).hexdigest()}  {name}\n" for name in FILES)
     if actual.encode() != files["K3-SHA256SUMS"]:
         raise ValueError("Kit checksum mismatch. Restore the original files.")
     commit = files["K3-COMMIT.txt"].decode("ascii").strip()
-    if not re.fullmatch("[0-9a-f]{40}", commit) or (expected_commit and commit != expected_commit.lower()):
+    if not re.fullmatch("[0-9a-f]{40}", commit) or (expected_commit is not None and commit != expected_commit.lower()):
         raise ValueError("Unexpected Tiramisu commit")
     # Verify the contents as well as the outer archive. Never extract to disk.
     with tarfile.open(fileobj=BytesIO(files[ARCHIVE]), mode="r:gz") as archive:
@@ -43,10 +44,14 @@ def check_kit(expected_commit, expected_digest):
                 raise ValueError("Unexpected archive member")
             with archive.extractfile(item) as stream:
                 data = stream.read()
+            if item.name in ("report-x100.py", "HANDOFF.zh-CN.md") and files[item.name] != data:
+                raise ValueError("Host and board copies differ: " + item.name)
             seen[item.name] = sha256(data).hexdigest()
             if item.name == "build-info.txt" and data.split(b"\n", 1)[0] != f"Tiramisu {commit}".encode():
                 raise ValueError("Archive and kit commits differ")
-        if not {"build-info.txt", "run-x100.sh", "check_rvv", "check_rvv_types", "x100_compare"} <= seen.keys():
+        needed = {"build-info.txt", "run-x100.sh", "check_rvv", "check_rvv_types",
+                  "x100_compare", "report-x100.py", "HANDOFF.zh-CN.md"}
+        if not needed <= seen.keys():
             raise ValueError("Missing board executables or build information")
         manifest = files["X100-SHA256SUMS"]
         if (seen.pop("SHA256SUMS", None) != sha256(manifest).hexdigest()
@@ -57,10 +62,15 @@ def check_kit(expected_commit, expected_digest):
     return files, commit
 
 
-def report(paths, commit):
+def report(paths, commit, cpu=None, mode=None):
+    options = []
+    if cpu is not None:
+        options.extend(["--cpu", cpu])
+    if mode is not None:
+        options.extend(["--mode", mode])
     subprocess.run([sys.executable, "-I", str(HERE / "report-x100.py"),
                     "--commit", commit, "--manifest", str(HERE / "X100-SHA256SUMS"),
-                    *map(str, paths)], check=True)
+                    *options, *map(str, paths)], check=True)
 
 
 def run_remote(args, files, commit):
@@ -83,29 +93,46 @@ def run_remote(args, files, commit):
     options = " --probe" if args.probe else " --benchmark" if args.benchmark else ""
     if args.cpu is not None:
         options += " " + args.cpu
+    if not args.probe:
+        # Fail before uploading if this host cannot save the results.
+        with tempfile.TemporaryFile(dir=Path.cwd()):
+            pass
     print(f"Remote working directory: ~/{folder}", flush=True)
-    command = f"umask 077 && mkdir {folder} && cd {folder} && tar -xf - && bash k3.sh{options}"
-    run = subprocess.run([*ssh, command], input=payload.getvalue(), stdout=subprocess.PIPE, timeout=300)
-    output = run.stdout.decode("utf-8", errors="replace")
-    print(output, end="", flush=True)
-    run.check_returncode()
-    if args.probe:
-        return
+    paths = []
+    for index in range(args.repeat or 1):
+        command = f"umask 077 && cd {folder}"
+        if index == 0:
+            command = f"umask 077 && mkdir {folder} && cd {folder} && tar -xf -"
+        command += f" && bash k3.sh{options}"
+        data = payload.getvalue() if index == 0 else b""
+        run = subprocess.run([*ssh, command], input=data, stdout=subprocess.PIPE, timeout=300)
+        output = run.stdout.decode("utf-8", errors="replace")
+        print(output, end="", flush=True)
+        run.check_returncode()
+        if args.probe:
+            return
+        paths.append(fetch(ssh, folder, output, index))
+        if len(paths) < (args.repeat or 1):
+            report([paths[-1]], commit, args.cpu, "benchmark")
+    report(paths, commit, args.cpu, "benchmark" if args.benchmark else "verify")
+
+
+def fetch(ssh, folder, output, index):
     matches = re.findall(r"^K3_RESULT=\./(k3-run-[A-Za-z0-9]{8}/x100-results-[A-Za-z0-9]{8}\.tar\.gz)$",
                          output, re.MULTILINE)
-    if len(matches) != 1:
-        raise ValueError("Missing or ambiguous result path. Keep the board logs.")
-    path = matches[0]
-    # Read a bounded result from the new directory only. Keep the remote copy.
-    result = subprocess.run([*ssh, f"head -c {LIMIT + 1} {folder}/{path}"], stdin=subprocess.DEVNULL,
+    hashes = re.findall(r"^K3_RESULT_SHA256=([0-9a-f]{64})$", output, re.MULTILINE)
+    if len(matches) != 1 or len(hashes) != 1:
+        raise ValueError("Missing or ambiguous result path or digest. Keep the board logs.")
+    # Retrieve only the bounded result file in the newly created directory.
+    result = subprocess.run([*ssh, f"head -c {LIMIT + 1} {folder}/{matches[0]}"], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, timeout=60, check=True).stdout
-    if not result.startswith(b"\x1f\x8b") or len(result) > LIMIT:
-        raise ValueError("Unexpected result data. Check board logs and SSH startup output.")
-    local = Path(folder + "-results.tar.gz").resolve()
+    if len(result) > LIMIT or sha256(result).hexdigest() != hashes[0]:
+        raise ValueError("Result transfer mismatch. Check the board logs and SSH startup output.")
+    local = Path(f"{folder}-{index + 1:02d}-results.tar.gz").resolve()
     with local.open("xb") as f:
         f.write(result)
     print(f"Saved {local}", flush=True)
-    report([local], commit)
+    return local
 
 
 def main():
@@ -118,9 +145,12 @@ def main():
     mode.add_argument("--probe", action="store_true", help="list eligible CPUs only")
     mode.add_argument("--benchmark", action="store_true", help="opt into physical board timings")
     parser.add_argument("--cpu", help="select this Linux CPU number")
+    parser.add_argument("--repeat", type=int, help="run independent benchmark sessions on the selected CPU")
     parser.add_argument("--commit", help="require this 40-digit Git commit")
     parser.add_argument("--digest", help="require this SHA-256 of K3-SHA256SUMS")
     args = parser.parse_args()
+    if args.repeat is not None and (args.repeat < 1 or not args.benchmark or args.cpu is None):
+        parser.error("--repeat needs a positive count, --benchmark and --cpu")
     if args.ssh is None and (args.probe or args.benchmark or args.cpu is not None):
         parser.error("--probe, --benchmark and --cpu require --ssh")
     try:

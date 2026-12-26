@@ -61,6 +61,10 @@ digest=$(sha256sum K3-SHA256SUMS)
 python3 k3.py --check --commit "$commit" --digest "${digest%% *}"
 expect 1 python3 k3.py --check --commit bad
 expect 1 python3 k3.py --check --digest bad
+expect 1 python3 k3.py --check --commit ''
+expect 1 python3 k3.py --check --digest ''
+expect 2 python3 k3.py --ssh k3-fixture --repeat 2
+expect 2 python3 k3.py --ssh k3-fixture --benchmark --repeat 2
 expect 1 python3 k3.py --ssh user@unknown
 expect 1 python3 k3.py --ssh k3-fixture --cpu invalid
 expect 77 bash k3.sh
@@ -70,6 +74,8 @@ python3 k3.py --ssh k3-fixture --cpu 4
 results=(k3-x100-*-results.tar.gz)
 [[ ${#results[@]} == 1 && -s ${results[0]} ]]
 python3 k3.py --report "${results[0]}"
+expect 1 python3 report-x100.py "${results[0]}" --cpu 2
+expect 1 python3 report-x100.py "${results[0]}" --mode benchmark
 # Corruption must be rejected by both launchers before any transfer or run.
 echo changed >> X100-SHA256SUMS
 expect 1 python3 k3.py --check

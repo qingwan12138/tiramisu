@@ -116,6 +116,9 @@ jobs:
       - name: Exercise the launcher and offline report checker with a simulated CPU list
         if: matrix.profile == 'x100'
         run: bash tests/riscv/test-x100-launcher.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz
+      - name: Check the RISC-V C++ CSV writer against the host parser with synthetic samples
+        if: matrix.profile == 'x100'
+        run: bash tests/riscv/test-x100-csv.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz
       - name: Prepare the portable K3 kit and check the archive before deployment
         if: matrix.profile == 'x100'
         run: bash tests/riscv/prepare-k3.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz build/rvv-x100/ready
@@ -173,3 +176,24 @@ jobs:
           path: build/riscv/rv64gc-lp64d.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+  windows-kit:
+    name: Check the published kit on Windows
+    needs: aot
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: x100-rvv1p0-vlen256
+          path: K3 X100
+      - name: Validate the downloaded artifact and host tools without connecting to a board
+        shell: pwsh
+        working-directory: K3 X100
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python k3.py --check --commit "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python report-x100.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-FileHash -Algorithm SHA256 -LiteralPath K3-SHA256SUMS
