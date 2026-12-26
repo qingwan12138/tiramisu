@@ -1,0 +1,34 @@
+--- a/src/CodeGen_RISCV.cpp
++++ b/src/CodeGen_RISCV.cpp
+@@ -47,3 +47,3 @@
+     if (target.has_feature(Target::RVV)) {
+-        arch_flags += ",+experimental-v";
++        arch_flags += ",+v,+zvl256b";
+     }
+@@ -70,3 +70,3 @@
+ int CodeGen_RISCV::native_vector_bits() const {
+-    return 128;
++    return target.has_feature(Target::RVV) ? 256 : 128;
+ }
+--- a/src/Target.cpp
++++ b/src/Target.cpp
+@@ -912,2 +912,4 @@
++    } else if (arch == Target::RISCV && has_feature(Target::RVV)) {
++        return 32 / data_size;
+     } else if (arch == Target::X86) {
+         if (is_integer && (has_feature(Halide::Target::AVX512_Skylake) ||
+--- a/src/CodeGen_LLVM.cpp
++++ b/src/CodeGen_LLVM.cpp
+@@ -268,3 +268,12 @@
+         std::string args = get_env_variable("HL_LLVM_ARGS");
++        // LLVM 14 needs an explicit minimum to lower fixed vectors to RVV.
++        // Limit this option to the dedicated X100 generator process. LLVM
++        // still requires +v on the individual module before using RVV.
++        user_assert(args.find("riscv-v-vector-bits-") == std::string::npos)
++            << "The X100 toolchain manages RVV vector length. Remove conflicting HL_LLVM_ARGS.\n";
++        if (!args.empty()) {
++            args += " ";
++        }
++        args += "-riscv-v-vector-bits-min=256";
+         if (!args.empty()) {
+             vector<std::string> arg_vec = split_string(args, " ");

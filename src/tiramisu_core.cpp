@@ -97,6 +97,17 @@ void init()
     fct->codegen(arguments, obj_filename, gen_architecture_flag, gen_python = gen_python);
 }
 
+Halide::Target spacemit_x100_target()
+{
+    using Target = Halide::Target;
+    const Target target(Target::Linux, Target::RISCV, 64, {Target::RVV});
+    if (!target.supported() || target.natural_vector_size<int32_t>() != 8) {
+        ERROR("X100 requires Halide with RVV 1.0 and a 256-bit vector width. "
+              "Build the dedicated toolchain with tests/riscv/build-deps.sh x100.", true);
+    }
+    return target;
+}
+
 void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
              const Halide::Target &target, bool gen_python)
 {

@@ -112,7 +112,8 @@ find_package(Threads REQUIRED)
 add_subdirectory(src)
 
 option(WITH_RISCV_TESTS "Test x86 and RV64 Linux AOT generation with QEMU" OFF)
-if (WITH_RISCV_TESTS)
+option(WITH_RVV_TESTS "Test SpacemiT X100 RVV 1.0 AOT with QEMU" OFF)
+if (WITH_RISCV_TESTS OR WITH_RVV_TESTS)
   add_subdirectory(tests/riscv)
 endif()
 

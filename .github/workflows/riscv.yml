@@ -8,6 +8,7 @@ on:
       - 'include/**'
       - 'src/**'
       - 'tests/riscv/**'
+      - 'utils/rvv/**'
       - 'CMakeLists.txt'
       - 'configure.cmake'
 
@@ -15,19 +16,38 @@ permissions:
   contents: read
 
 jobs:
-  rv64:
+  aot:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: scalar
+            image: ubuntu:22.04
+            llvm: 13
+            work: riscv
+            rvv: 'OFF'
+          - profile: x100
+            image: ubuntu:24.04
+            llvm: 14
+            work: rvv-x100
+            rvv: 'ON'
+    name: ${{ matrix.profile }} / LLVM ${{ matrix.llvm }}
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    container: ${{ matrix.image }}
     timeout-minutes: 60
     env:
       DEBIAN_FRONTEND: noninteractive
       JOBS: 3
+      LLVM_VERSION: ${{ matrix.llvm }}
+      PROFILE: ${{ matrix.profile }}
+      WORK: ${{ matrix.work }}
     steps:
       - name: Install host and cross tools
         run: |
           apt-get update -qq
           apt-get install -y --no-install-recommends ca-certificates git file build-essential cmake ninja-build \
-            clang-13 libclang-13-dev llvm-13-dev libpng-dev libjpeg-dev libzstd-dev libffi-dev libtinfo-dev libxml2-dev \
+            clang-$LLVM_VERSION libclang-$LLVM_VERSION-dev llvm-$LLVM_VERSION-dev patch \
+            libpng-dev libjpeg-dev libzstd-dev libffi-dev libtinfo-dev libxml2-dev \
             g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user zstd
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,33 +62,39 @@ jobs:
         run: |
           halide=$(git rev-parse HEAD:3rdParty/Halide)
           isl=$(git rev-parse HEAD:3rdParty/isl)
-          echo "key=jammy-$(llvm-config-13 --version)-$halide-$isl-${{ hashFiles('tests/riscv/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+          patchkey=""
+          if [ "$PROFILE" = x100 ]; then patchkey=$(git rev-parse HEAD:utils/rvv/halide14-x100.patch); fi
+          version=$(llvm-config-$LLVM_VERSION --version)
+          echo "key=$PROFILE-$version-$halide-$isl-$patchkey-${{ hashFiles('tests/riscv/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: cache
         with:
-          path: build/riscv/prefix
+          path: build/${{ matrix.work }}/prefix
           key: ${{ steps.deps.outputs.key }}
       - name: Build Halide and ISL
         if: steps.cache.outputs.cache-hit != 'true'
-        run: bash tests/riscv/build-deps.sh
+        run: bash tests/riscv/build-deps.sh "$PROFILE"
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         if: steps.cache.outputs.cache-hit != 'true'
         with:
-          path: build/riscv/prefix
+          path: build/${{ matrix.work }}/prefix
           key: ${{ steps.deps.outputs.key }}
       - name: Build the x86 host compiler
         run: |
-          prefix="$PWD/build/riscv/prefix"
+          prefix="$PWD/build/$WORK/prefix"
           # Existing x86 tests write their objects to the source-relative build/ directory.
           cmake -S . -B build -G Ninja -DWITH_PYTHON_BINDINGS=OFF -DWITH_TESTS=ON -DWITH_RISCV_TESTS=ON \
-            -DCMAKE_PREFIX_PATH="$prefix" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
+            -DWITH_RVV_TESTS=${{ matrix.rvv }} -DCMAKE_PREFIX_PATH="$prefix" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
             -DISL_LIB_DIRECTORY="$prefix/lib"
-          cmake --build build --parallel "$JOBS" --target riscv_aot_generator test_12 test_104 test_109
+          targets="riscv_aot_generator test_12 test_104 test_109"
+          if [ "$PROFILE" = x100 ]; then targets="$targets rvv_generator"; fi
+          cmake --build build --parallel "$JOBS" --target $targets
       - name: Check existing x86 generators and wrappers
         run: HL_NUM_THREADS=1 ctest --test-dir build -R '^(12|104|109)$' --no-tests=error --output-on-failure
       - name: Check native x86 and emulated RV64 kernels
         run: ctest --test-dir build -L riscv --no-tests=error --verbose
       - name: Package verified RV64 files with their build information
+        if: matrix.profile == 'scalar'
         shell: bash
         run: |
           out=build/tests/riscv/rv64
@@ -89,6 +115,7 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           tar -czf "$GITHUB_WORKSPACE/build/riscv/rv64gc-lp64d.tar.gz" "${files[@]}" SHA256SUMS
       - name: Verify the archive on a clean path
+        if: matrix.profile == 'scalar'
         shell: bash
         run: |
           archive="$PWD/build/riscv/rv64gc-lp64d.tar.gz"
@@ -102,6 +129,7 @@ jobs:
             runner.cpp *.o -pthread -ldl -lm -o relinked
           qemu-riscv64 -cpu rv64 ./relinked
       - name: Save standalone RV64 kernels and correctness executable
+        if: matrix.profile == 'scalar'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: rv64gc-lp64d

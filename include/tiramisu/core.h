@@ -139,6 +139,12 @@ void init();
  void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const bool gen_cuda_stmt = false, bool gen_python = false);
  void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const tiramisu::hardware_architecture_t gen_architecture_flag, bool gen_python = false);
 
+/** RV64 Linux with RVV 1.0 and a 256-bit minimum VLEN for SpacemiT K3 X100.
+ *  Requires the dedicated X100 Halide build. Use natural_vector_size<T>()
+ *  for the width passed to computation::vectorize().
+ */
+Halide::Target spacemit_x100_target();
+
 /** Generate a CPU object for an explicit Halide target, including its exact feature set.
  *  For example, use Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64)
  *  for RV64 Linux. This does not change the default target for other calls.
