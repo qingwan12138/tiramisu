@@ -91,8 +91,30 @@ jobs:
           cmake --build build --parallel "$JOBS" --target $targets
       - name: Check existing x86 generators and wrappers
         run: HL_NUM_THREADS=1 ctest --test-dir build -R '^(12|104|109)$' --no-tests=error --output-on-failure
+      - name: Reject RVV on the unmodified scalar toolchain
+        if: matrix.profile == 'scalar'
+        shell: bash
+        run: |
+          cd build
+          if ./riscv_aot_generator rv64 raw_rvv > reject.log 2>&1; then
+            echo "Unpatched Halide accepted a raw RVV target" >&2
+            exit 1
+          fi
+          grep -F "Halide 14 RVV requires" reject.log
+          test ! -e raw_rvv.o
       - name: Check native x86 and emulated RV64 kernels
         run: ctest --test-dir build -L riscv --no-tests=error --verbose
+      - name: Package, extract and relink the X100 board tests
+        if: matrix.profile == 'x100'
+        run: bash tests/riscv/package-x100.sh build/rvv-x100/prefix build/tests/riscv/x100
+      - name: Save X100 kernels, instruction evidence and correctness executable
+        if: matrix.profile == 'x100'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: x100-rvv1p0-vlen256
+          path: build/rvv-x100/x100-rvv1p0-vlen256.tar.gz
+          if-no-files-found: error
+          retention-days: 14
       - name: Package verified RV64 files with their build information
         if: matrix.profile == 'scalar'
         shell: bash

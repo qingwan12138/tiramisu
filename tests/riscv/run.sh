@@ -48,6 +48,7 @@ check_rejection() {
 }
 
 if [[ $platform == rv64 ]]; then
+    check_rejection wrong_arch_rvv "RVV requires a RISC-V architecture"
     check_rejection unknown "AOT requires a known OS"
     check_rejection bad_bits "AOT requires a known OS"
     check_rejection bad_jit "AOT cannot use the Halide JIT feature"

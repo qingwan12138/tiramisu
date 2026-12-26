@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/auxv.h>
+#include <sys/prctl.h>
 #include <type_traits>
 
 #include "rvv_sizes.h"
@@ -129,6 +130,14 @@ int main() {
         std::fputs("SKIP: Linux does not advertise the RISC-V V extension\n", stderr);
         return 77;
     }
+#ifdef PR_RISCV_V_GET_CONTROL
+    // A Linux thread can have V disabled even when the CPU supports it.
+    const int state = prctl(PR_RISCV_V_GET_CONTROL, 0L, 0L, 0L, 0L);
+    if (state >= 0 && (state & PR_RISCV_V_VSTATE_CTRL_CUR_MASK) == PR_RISCV_V_VSTATE_CTRL_OFF) {
+        std::fputs("SKIP: Linux has disabled vector instructions for this thread\n", stderr);
+        return 77;
+    }
+#endif
     unsigned long vlenb;
     asm volatile("csrr %0, 0xc22" : "=r"(vlenb));
     std::printf("VLEN=%lu\n", vlenb * 8);

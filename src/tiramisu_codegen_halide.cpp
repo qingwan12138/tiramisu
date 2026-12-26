@@ -4067,6 +4067,21 @@ void function::compile_halide_obj(const std::string &obj_file_name, const Halide
     if (target.has_feature(Halide::Target::JIT)) {
         ERROR("AOT cannot use the Halide JIT feature: " << target.to_string(), true);
     }
+    if (target.has_feature(Halide::Target::RVV)) {
+        if (target.arch != Halide::Target::RISCV) {
+            ERROR("RVV requires a RISC-V architecture.", true);
+        }
+#ifdef TIRAMISU_HALIDE_14
+        // Stock Halide 14 accepts the RVV flag even though its LLVM backend
+        // can silently scalarize fixed vectors or emit pre-1.0 encodings.
+        if (target.os != Halide::Target::Linux || target.bits != 64 ||
+            target.has_feature(Halide::Target::SoftFloatABI) ||
+            target.natural_vector_size<int32_t>() != 8) {
+            ERROR("Halide 14 RVV requires the X100 RV64 Linux LP64D toolchain. "
+                  "Run tests/riscv/build-deps.sh x100 and use its prefix.", true);
+        }
+#endif
+    }
     if (!target.supported()) {
         ERROR("The linked Halide library does not support " << target.to_string()
               << ". Enable the corresponding backend in both LLVM and Halide.", true);

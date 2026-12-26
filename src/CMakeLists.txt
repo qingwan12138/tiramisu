@@ -29,6 +29,9 @@ ${CMAKE_SOURCE_DIR}/include/tiramisu/tiramisu.h
 )
 
 add_library(tiramisu SHARED ${SOURCES})
+if (Halide_VERSION_MAJOR EQUAL 14)
+  target_compile_definitions(tiramisu PRIVATE TIRAMISU_HALIDE_14)
+endif()
 target_link_libraries(tiramisu Halide::Halide Halide::Runtime Halide::Tools ${ISLLib})
 target_link_libraries(tiramisu Threads::Threads)
 set_target_properties(tiramisu

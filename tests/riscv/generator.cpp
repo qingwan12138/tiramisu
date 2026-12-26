@@ -27,6 +27,10 @@ void emit(const std::vector<buffer *> &args, const std::string &name, bool host)
         tiramisu::codegen(args, path);
     } else if (name == "gemm_swapped") {
         tiramisu::codegen(args, path, rv64.with_feature(Target::NoRuntime));
+    } else if (name == "wrong_arch_rvv") {
+        tiramisu::codegen(args, path, Halide::get_host_target().with_feature(Target::RVV));
+    } else if (name == "raw_rvv") {
+        tiramisu::codegen(args, path, rv64.with_feature(Target::RVV));
     } else if (name == "bad_bits") {
         tiramisu::codegen(args, path, Target(Target::Linux, Target::RISCV, 16));
     } else if (name == "bad_jit") {
@@ -130,7 +134,8 @@ int main(int argc, char **argv) {
     const std::string name = argv[2];
     tiramisu::init(name);
     if (name == "add_plain" || name == "add_unrolled" || name == "add_legacy" ||
-        name == "bad_bits" || name == "bad_jit" || name == "unknown") {
+        name == "bad_bits" || name == "bad_jit" || name == "unknown" ||
+        name == "wrong_arch_rvv" || name == "raw_rvv") {
         vector_add(name, host);
     } else if (name == "gemm_plain" || name == "gemm_tiled" || name == "gemm_swapped") {
         gemm(name, host);

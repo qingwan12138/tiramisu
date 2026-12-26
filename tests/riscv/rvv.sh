@@ -21,8 +21,9 @@ for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
     grep -Eq 'Class: +ELF64' "$name.elf"
     grep -Eq 'Machine: +RISC-V' "$name.elf"
     grep -q 'double-float ABI' "$name.elf"
+    grep -Eq 'Tag_RISCV_arch: .*_v1p0_.*zvl256b' "$name.elf"
     "$objdump" -d --mattr=+m,+a,+f,+d,+c,+v --no-show-raw-insn \
-        --disassemble-symbols="$name" "$name.o" > "$name.asm"
+        --section=".text.$name" "$name.o" > "$name.asm"
     grep -E '[[:space:]]v[a-z]+' "$name.asm" | head -n 16 || true
 done
 
@@ -46,14 +47,35 @@ for cpu in rv64,v=false rv64,v=true,vext_spec=v1.0,vlen=128,elen=64; do
     fi
 done
 
-# Only count instructions in the exported kernel, never in the embedded runtime.
-for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
-    grep -Eq 'vset(i)?vli' "$name.asm"
-    grep -Eq 'vle(32|64)\.v' "$name.asm"
-    grep -Eq 'vse(32|64)\.v' "$name.asm"
+# Check the exact kernel symbol twice: once in the relocatable object, then
+# in the translation blocks reached by QEMU for the linked executable.
+check_vector_code() {
+    local name=$1 file=$2 bits=32
+    [[ $name != rvv_2mm_f64 ]] || bits=64
+    grep -Eq 'vset(i)?vli' "$file" &&
+    grep -Eq "vle$bits\\.v" "$file" &&
+    grep -Eq "vse$bits\\.v" "$file" || return 1
     if [[ $name == rvv_add_i32 ]]; then
-        grep -Eq 'vadd\.vv' "$name.asm"
+        grep -Eq 'vadd\.vv' "$file"
     else
-        grep -Eq 'vf(mul|macc|madd)\.v[flv]' "$name.asm"
+        # Multiplication alone could be just the initial scaling of C or D.
+        grep -Eq 'vfm(acc|add)\.v[fv]' "$file" ||
+            { grep -Eq 'vfmul\.v[fv]' "$file" && grep -Eq 'vfadd\.v[fv]' "$file"; }
     fi
+}
+for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
+    range=$(riscv64-linux-gnu-nm -S --defined-only check_rvv |
+        awk -v n="$name" '$3 == "T" && $4 == n {print "0x" $1 "+0x" $2}')
+    [[ $range =~ ^0x[0-9a-f]+\+0x[0-9a-f]+$ ]]
+    "$qemu" -cpu rv64,v=true,vext_spec=v1.0,vlen=256,elen=64 \
+        -d in_asm -dfilter "$range" -D "$name.trace" ./check_rvv
+    grep -E '[[:space:]]v[a-z]+' "$name.trace" | head -n 16 || true
+    for file in "$name.asm" "$name.trace"; do
+        if ! check_vector_code "$name" "$file"; then
+            echo "Missing expected RVV arithmetic or memory operations in $file" >&2
+            head -n 120 "$file" >&2
+            exit 1
+        fi
+        echo "Verified RVV operations in $file"
+    done
 done
