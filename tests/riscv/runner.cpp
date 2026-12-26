@@ -32,7 +32,7 @@ void check_target(const halide_filter_metadata_t *md) {
     static_assert(__riscv_xlen == 64, "expected RV64");
     std::string expected = "riscv-64-linux";
     if (std::string(md->name) == "add_legacy") expected += "-large_buffers";
-    if (std::string(md->name) == "gemm_swapped") expected += "-strict_float";
+    if (std::string(md->name) == "gemm_swapped") expected += "-no_runtime";
     require(target == expected, md->name, "incorrect RV64 target or features");
 #else
     require(target == "x86-64-linux-avx-large_buffers-sse41",

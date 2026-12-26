@@ -65,6 +65,15 @@ for name in add_plain add_legacy add_unrolled gemm_plain gemm_tiled gemm_swapped
 done
 
 if [[ $platform == rv64 ]]; then
+    # Verify NoRuntime in the symbol table as well as the metadata. gemm_swapped
+    # links against the shared weak runtime provided by the other objects.
+    runtime_symbols=$(riscv64-linux-gnu-nm -g --defined-only gemm_plain.o)
+    kernel_symbols=$(riscv64-linux-gnu-nm -g --defined-only gemm_swapped.o)
+    if ! grep -Eq ' halide_malloc$' <<< "$runtime_symbols" ||
+         grep -Eq ' halide_malloc$' <<< "$kernel_symbols"; then
+        echo "Unexpected Halide runtime definitions in GEMM objects" >&2
+        exit 1
+    fi
     check_elf after_cross.o "Advanced Micro Devices X86-64"
     rm -f after_cross.o after_cross.o.h
 fi

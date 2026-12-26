@@ -21,11 +21,23 @@ HL_NUM_THREADS=1 ./check_aot
 
 A successful run exits with zero and ends with `PASS: 8 AOT kernels`.
 The archive includes each kernel's object and C header, the test harness
-source and dimensions, and a build record with commit IDs, tool versions
-and ELF attributes. The same binary can run on the host with
+source, dimensions, matching Halide runtime headers and a build record with
+commit IDs, tool versions and ELF attributes. The same binary can run on the host with
 `HL_NUM_THREADS=1 qemu-riscv64 -cpu rv64 ./check_aot`.
 Emulated results establish functional correctness only. Record the board,
 OS, CPU core selection and commit separately when validating on hardware.
+
+To relink the packaged objects from the extracted directory on the host, run
+
+```sh
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
+  runner.cpp *.o -pthread -ldl -lm -o relinked
+HL_NUM_THREADS=1 qemu-riscv64 -cpu rv64 ./relinked
+```
+
+The `gemm_swapped.o` test specifically requests `Target::NoRuntime`. It
+uses the runtime supplied by the other objects in this link. For a separate
+application, link a matching Halide runtime or omit the feature.
 
 ## Select the target in a generator
 
@@ -89,8 +101,8 @@ Override them with `RISCV_CXX` and `QEMU_RISCV64` at test time.
 * Each architecture runs integer vector addition through the high-level
   and legacy interfaces, plus an unrolled version with a tail.
 * GEMM computes `C = 1.5 A B + 0.5 C` with plain, tiled and interchanged
-  loops. The interchanged RV64 case requests `StrictFloat` to check
-  explicit feature forwarding.
+  loops. The interchanged RV64 case uses `NoRuntime`. Tests inspect both
+  the metadata and the presence or absence of the `halide_malloc` definition.
 * 2mm computes `D = 1.5 (A B) C + 0.5 D` with a temporary buffer, both
   with and without scheduling. Rectangular shapes exercise partial tiles.
 * Small binary fractions allow exact element-wise comparisons. The
@@ -100,5 +112,7 @@ Override them with `RISCV_CXX` and `QEMU_RISCV64` at test time.
   one process to catch target leakage.
 
 The CTest outputs are under `build/riscv/host/tests/riscv/{host,rv64}`.
+CI configures the host in `build/` so the existing x86 tests 12, 104 and
+109 can also use their hard-coded output paths.
 The default project build leaves `WITH_RISCV_TESTS` off. This path does
 not change Python bindings, auto-scheduler execution or GPU compilation.

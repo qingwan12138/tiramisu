@@ -59,16 +59,19 @@ jobs:
       - name: Build the x86 host compiler
         run: |
           prefix="$PWD/build/riscv/prefix"
-          cmake -S . -B build/riscv/host -G Ninja -DWITH_PYTHON_BINDINGS=OFF -DWITH_RISCV_TESTS=ON \
+          # Existing x86 tests write their objects to the source-relative build/ directory.
+          cmake -S . -B build -G Ninja -DWITH_PYTHON_BINDINGS=OFF -DWITH_TESTS=ON -DWITH_RISCV_TESTS=ON \
             -DCMAKE_PREFIX_PATH="$prefix" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
             -DISL_LIB_DIRECTORY="$prefix/lib"
-          cmake --build build/riscv/host --parallel "$JOBS" --target riscv_aot_generator
+          cmake --build build --parallel "$JOBS" --target riscv_aot_generator test_12 test_104 test_109
+      - name: Check existing x86 generators and wrappers
+        run: HL_NUM_THREADS=1 ctest --test-dir build -R '^(12|104|109)$' --no-tests=error --output-on-failure
       - name: Check native x86 and emulated RV64 kernels
-        run: ctest --test-dir build/riscv/host -L riscv --no-tests=error --verbose
+        run: ctest --test-dir build -L riscv --no-tests=error --verbose
       - name: Package verified RV64 files with their build information
         shell: bash
         run: |
-          out=build/riscv/host/tests/riscv/rv64
+          out=build/tests/riscv/rv64
           {
             echo "Tiramisu $GITHUB_SHA"
             echo "Halide $(git rev-parse HEAD:3rdParty/Halide)"
@@ -79,10 +82,12 @@ jobs:
             riscv64-linux-gnu-readelf -hA "$out"/*.o "$out/check_aot"
           } > "$out/build-info.txt"
           cp tests/riscv/{runner.cpp,sizes.h,README.md} LICENSE "$out/"
+          cp build/riscv/prefix/include/{HalideRuntime.h,HalideBuffer.h} "$out/"
+          cp build/riscv/prefix/share/doc/Halide/LICENSE.txt "$out/Halide-LICENSE.txt"
           cd "$out"
-          sha256sum *.o *.o.h check_aot build-info.txt runner.cpp sizes.h LICENSE README.md > SHA256SUMS
-          tar -czf "$GITHUB_WORKSPACE/build/riscv/rv64gc-lp64d.tar.gz" \
-            *.o *.o.h check_aot build-info.txt runner.cpp sizes.h LICENSE README.md SHA256SUMS
+          files=(*.o *.h check_aot build-info.txt runner.cpp LICENSE Halide-LICENSE.txt README.md)
+          sha256sum "${files[@]}" > SHA256SUMS
+          tar -czf "$GITHUB_WORKSPACE/build/riscv/rv64gc-lp64d.tar.gz" "${files[@]}" SHA256SUMS
       - name: Verify the archive on a clean path
         shell: bash
         run: |
@@ -91,7 +96,11 @@ jobs:
           tar -xzf "$archive"
           sha256sum -c SHA256SUMS
           test -x check_aot
-          HL_NUM_THREADS=1 qemu-riscv64 -cpu rv64 ./check_aot
+          export HL_NUM_THREADS=1
+          qemu-riscv64 -cpu rv64 ./check_aot
+          riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
+            runner.cpp *.o -pthread -ldl -lm -o relinked
+          qemu-riscv64 -cpu rv64 ./relinked
       - name: Save standalone RV64 kernels and correctness executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

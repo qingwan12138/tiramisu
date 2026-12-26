@@ -26,7 +26,7 @@ void emit(const std::vector<buffer *> &args, const std::string &name, bool host)
     } else if (host) {
         tiramisu::codegen(args, path);
     } else if (name == "gemm_swapped") {
-        tiramisu::codegen(args, path, rv64.with_feature(Target::StrictFloat));
+        tiramisu::codegen(args, path, rv64.with_feature(Target::NoRuntime));
     } else if (name == "bad_bits") {
         tiramisu::codegen(args, path, Target(Target::Linux, Target::RISCV, 16));
     } else if (name == "bad_jit") {
