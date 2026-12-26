@@ -1,0 +1,203 @@
+#include <HalideBuffer.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <sched.h>
+
+#include "riscv_runtime.h"
+#include "x100_cases.h"
+#include "gemm_plain_scalar.o.h"
+#include "gemm_plain_rvv.o.h"
+#include "gemm_tiled_scalar.o.h"
+#include "gemm_tiled_rvv.o.h"
+#include "gemm_unrolled_scalar.o.h"
+#include "gemm_unrolled_rvv.o.h"
+
+using Halide::Runtime::Buffer;
+using namespace x100_test;
+
+namespace {
+
+struct Variant {
+    const char *schedule;
+    const char *isa;
+    decltype(&gemm_plain_scalar) kernel;
+};
+
+constexpr Variant variants[] = {
+    {"plain", "scalar", gemm_plain_scalar}, {"plain", "rvv", gemm_plain_rvv},
+    {"tiled", "scalar", gemm_tiled_scalar}, {"tiled", "rvv", gemm_tiled_rvv},
+    {"unrolled", "scalar", gemm_unrolled_scalar}, {"unrolled", "rvv", gemm_unrolled_rvv},
+};
+constexpr int count = sizeof(variants) / sizeof(variants[0]);
+constexpr int rounds = 24, calls = 16;
+static_assert(count == 6 && rounds % 12 == 0, "Use complete balanced cycles of six variants");
+using Samples = std::array<double, rounds>;
+
+struct Matrices {
+    Buffer<float> a{inner, rows}, b{cols, inner}, c{cols, rows}, ref{cols, rows};
+
+    Matrices() {
+        // Integer numerators keep all FP32 products and partial sums exact.
+        auto left = [](int i, int k) { return (17 * i + 11 * k + i * k + 19) % 83 - 41; };
+        auto right = [](int k, int j) { return (13 * k + 7 * j + 3 * k * j + 5) % 89 - 44; };
+        for (int i = 0; i < rows; ++i)
+            for (int k = 0; k < inner; ++k) a(k, i) = left(i, k) / 8.0f;
+        for (int k = 0; k < inner; ++k)
+            for (int j = 0; j < cols; ++j) b(j, k) = right(k, j) / 8.0f;
+        for (int i = 0; i < rows; ++i) {
+            for (int j = 0; j < cols; ++j) {
+                int sum = 0;
+                for (int k = 0; k < inner; ++k) sum += left(i, k) * right(k, j);
+                ref(j, i) = sum / 64.0f;
+            }
+        }
+    }
+
+    void run(const Variant &v) {
+        if (v.kernel(a.raw_buffer(), b.raw_buffer(), c.raw_buffer()) != 0) {
+            std::fprintf(stderr, "FAIL %s/%s: kernel error\n", v.schedule, v.isa);
+            std::exit(1);
+        }
+    }
+
+    void verify(const Variant &v) {
+        // Detect missing writes, then detect accidental accumulation on reuse.
+        c.fill(std::numeric_limits<float>::quiet_NaN());
+        for (int pass = 1; pass <= 2; ++pass) {
+            run(v);
+            for (int i = 0; i < rows; ++i) {
+                for (int j = 0; j < cols; ++j) {
+                    if (c(j, i) != ref(j, i)) {
+                        std::fprintf(stderr, "FAIL %s/%s pass %d [%d,%d]: got %.9g, expected %.9g\n",
+                                     v.schedule, v.isa, pass, i, j, c(j, i), ref(j, i));
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+int pinned_cpu() {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) != 0 || CPU_COUNT(&set) != 1) return -1;
+    const int cpu = sched_getcpu();
+    return cpu >= 0 && CPU_ISSET(cpu, &set) ? cpu : -1;
+}
+
+// Keep scalar and RVV adjacent. Alternate the first ISA, rotate schedules
+// and reverse the schedule order after each set of six rounds.
+int variant_at(int round, int position) {
+    const int pair = position / 2;
+    const int schedule = (round + (round / 6 % 2 ? 2 - pair : pair)) % 3;
+    return 2 * schedule + (round + position) % 2;
+}
+
+struct Summary {
+    double median, mad;
+};
+
+Summary summarize(Samples values) {
+    auto median = [&] {
+        std::sort(values.begin(), values.end());
+        return (values[rounds / 2 - 1] + values[rounds / 2]) / 2;
+    };
+    const double center = median();
+    for (double &x : values) x = std::abs(x - center);
+    return {center, median()};
+}
+
+// Exercise the statistics and ordering on the untimed CI path as well.
+bool check_plan() {
+    Samples descending{};
+    int visits[count][count]{};
+    for (int r = 0; r < rounds; ++r) {
+        descending[r] = rounds - r;
+        bool seen[count]{};
+        for (int p = 0; p < count; ++p) {
+            const int id = variant_at(r, p);
+            if (id < 0 || id >= count || seen[id]) return false;
+            seen[id] = true;
+            ++visits[id][p];
+        }
+    }
+    for (const auto &row : visits)
+        for (int n : row)
+            if (n != rounds / count) return false;
+    const auto s = summarize(descending);
+    return s.median == (rounds + 1) / 2.0 && s.mad == rounds / 4.0;
+}
+
+int benchmark(Matrices &m, int cpu, unsigned bits) {
+    using Clock = std::chrono::steady_clock;
+    for (const auto &v : variants)
+        for (int i = 0; i < 3; ++i) m.run(v);
+
+    long long elapsed[rounds][count];
+    for (int r = 0; r < rounds; ++r) {
+        for (int p = 0; p < count; ++p) {
+            const auto &v = variants[variant_at(r, p)];
+            const auto start = Clock::now();
+            for (int i = 0; i < calls; ++i) m.run(v);
+            const auto delta = Clock::now() - start;
+            elapsed[r][p] = std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count();
+            if (pinned_cpu() != cpu || elapsed[r][p] <= 0) {
+                std::fputs("FAIL: changed CPU affinity or invalid elapsed time\n", stderr);
+                return 1;
+            }
+        }
+    }
+
+    // Defer all output and statistics until the last batch has finished.
+    std::puts("kind,schedule,isa,round,position,calls,elapsed_ns,ns_per_call,median_ns,mad_ns,cpu,vlen_bits");
+    Samples samples[count]{};
+    for (int r = 0; r < rounds; ++r) {
+        for (int p = 0; p < count; ++p) {
+            const int id = variant_at(r, p);
+            const auto &v = variants[id];
+            samples[id][r] = static_cast<double>(elapsed[r][p]) / calls;
+            std::printf("sample,%s,%s,%d,%d,%d,%lld,%.6f,,,%d,%u\n", v.schedule, v.isa,
+                        r + 1, p + 1, calls, elapsed[r][p], samples[id][r], cpu, bits);
+        }
+    }
+    for (int id = 0; id < count; ++id) {
+        const auto s = summarize(samples[id]);
+        std::printf("summary,%s,%s,,,,,,%.6f,%.6f,%d,%u\n", variants[id].schedule,
+                    variants[id].isa, s.median, s.mad, cpu, bits);
+    }
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    const bool measure = argc == 2 && std::strcmp(argv[1], "--benchmark") == 0;
+    if (argc != 1 && !measure) {
+        std::fprintf(stderr, "Usage: %s [--benchmark]\n", argv[0]);
+        return 2;
+    }
+    const unsigned bits = tiramisu::runtime::rvv_bits();
+    const bool vector = bits >= 256;
+    const int cpu = measure ? pinned_cpu() : -1;
+    if (measure && (!vector || cpu < 0)) {
+        std::fputs("SKIP: benchmark requires VLEN >= 256 and single-CPU affinity\n", stderr);
+        return 77;
+    }
+
+    if (!check_plan()) {
+        std::fputs("FAIL: invalid benchmark order or statistics\n", stderr);
+        return 1;
+    }
+    Matrices m;
+    const int step = vector ? 1 : 2;
+    for (int i = 0; i < count; i += step) m.verify(variants[i]);
+    std::fprintf(measure ? stderr : stdout, "VLEN=%u\n%s\n", bits,
+                 vector ? "PASS: 6 GEMM variants" : "PASS: 3 scalar GEMM variants");
+    return measure ? benchmark(m, cpu, bits) : 0;
+}

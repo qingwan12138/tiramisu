@@ -15,19 +15,26 @@ archive="$prefix/../x100-rvv1p0-vlen256.tar.gz"
     echo "LLVM $(llvm-config-14 --version)"
     riscv64-linux-gnu-g++ --version
     qemu-riscv64 --version
-    riscv64-linux-gnu-readelf -hA "$out/check_rvv"
+    riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare"
 } > "$out/build-info.txt"
-cp tests/riscv/{rvv_runner.cpp,rvv_sizes.h,run-x100.sh,X100.md} include/tiramisu/riscv_runtime.h LICENSE "$out/"
+cp tests/riscv/{rvv_runner.cpp,rvv_sizes.h,x100_compare.cpp,x100_cases.h,run-x100.sh,X100.md} \
+    include/tiramisu/riscv_runtime.h LICENSE "$out/"
 cp "$prefix"/include/{HalideRuntime.h,HalideBuffer.h} "$out/"
 cp "$prefix/share/doc/Halide/LICENSE.txt" "$out/Halide-LICENSE.txt"
 cd "$out"
 chmod +x run-x100.sh
 files=(check_rvv run-x100.sh build-info.txt rvv_runner.cpp rvv_sizes.h riscv_runtime.h HalideBuffer.h HalideRuntime.h
-       LICENSE Halide-LICENSE.txt X100.md 256.log 512.log)
+       LICENSE Halide-LICENSE.txt X100.md 256.log 512.log x100_compare x100_cases.h x100_compare.cpp
+       compare-{0,128,256,512}.log)
 objects=()
 for kernel in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
     files+=("$kernel".{o,o.h,asm,elf,trace})
     objects+=("$kernel.o")
+done
+pairs=()
+for kernel in gemm_{plain,tiled,unrolled}_{scalar,rvv}; do
+    files+=("$kernel".{o,o.h,asm,elf})
+    pairs+=("$kernel.o")
 done
 sha256sum "${files[@]}" > SHA256SUMS
 tar -czf "$archive" "${files[@]}" SHA256SUMS
@@ -43,4 +50,9 @@ qemu-riscv64 -cpu "$cpu" ./check_rvv
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     rvv_runner.cpp "${objects[@]}" -pthread -ldl -lm -o relinked
 qemu-riscv64 -cpu "$cpu" ./relinked
+qemu-riscv64 -cpu "$cpu" ./x100_compare
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
+    x100_compare.cpp "${pairs[@]}" -pthread -ldl -lm -o relinked_compare
+qemu-riscv64 -cpu "$cpu" ./relinked_compare
+qemu-riscv64 -cpu rv64,v=false ./relinked_compare
 sha256sum "$archive"

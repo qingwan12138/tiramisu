@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "rvv_sizes.h"
+#include "x100_cases.h"
 
 using namespace tiramisu;
 using namespace rvv_test;
@@ -107,6 +108,40 @@ void two_mm(const std::string &name, const Halide::Target &target) {
     tiramisu::codegen({&x, &y, &w, &z}, name + ".o", target);
 }
 
+// Paired variants share bounds, initialization, layout and reduction order.
+// Every invocation starts from zero so a timing batch can reuse its buffers.
+bool comparison_gemm(const std::string &name, const Halide::Target &x100) {
+    const bool rvv = name == "gemm_plain_rvv" || name == "gemm_tiled_rvv" || name == "gemm_unrolled_rvv";
+    if (!rvv && name != "gemm_plain_scalar" && name != "gemm_tiled_scalar" && name != "gemm_unrolled_scalar")
+        return false;
+    const auto target = rvv ? x100 : Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64);
+    namespace shape = x100_test;
+    var i("i", 0, shape::rows), j("j", 0, shape::cols), k("k", 0, shape::inner);
+    input a("a", {i, k}, p_float32), b("b", {k, j}, p_float32);
+    computation zero("zero", {i, j}, 0.0f);
+    computation update("update", {i, j, k}, zero(i, j) + a(i, k) * b(k, j));
+    update.interchange(j, k);
+    var io("io"), ko("ko"), ii("ii"), ki("ki");
+    if (name.find("gemm_plain_") != 0)
+        update.tile(i, k, shape::tile_rows, shape::tile_depth, io, ko, ii, ki);
+    if (update.vectorize(j, target) != rvv) {
+        ERROR("Unexpected vectorization decision for " << name, true);
+    }
+    if (name.find("gemm_unrolled_") == 0)
+        update.tag_unroll_level(ki);
+    zero.then(update, computation::root);
+
+    buffer x("x", {shape::rows, shape::inner}, p_float32, a_input);
+    buffer y("y", {shape::inner, shape::cols}, p_float32, a_input);
+    buffer z("z", {shape::rows, shape::cols}, p_float32, a_output);
+    a.store_in(&x);
+    b.store_in(&y);
+    zero.store_in(&z);
+    update.store_in(&z, {i, j});
+    tiramisu::codegen({&x, &y, &z}, name + ".o", target);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) try {
@@ -136,7 +171,7 @@ int main(int argc, char **argv) try {
         gemm(name, target);
     } else if (name == "rvv_2mm_f64") {
         two_mm(name, target);
-    } else {
+    } else if (!comparison_gemm(name, target)) {
         return 2;
     }
 } catch (const Halide::Error &error) {

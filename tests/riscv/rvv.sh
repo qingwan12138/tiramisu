@@ -103,3 +103,4 @@ for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
 done
 
 bash "$src/rvv-edges.sh" "$generator" "$include"
+bash "$src/x100-compare.sh" "$generator" "$include"
