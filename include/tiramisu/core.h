@@ -4919,8 +4919,9 @@ public:
      * Schedule an independent loop of one computation at the target's
      * natural width for its result type. The caller checks dependencies.
      * Returns true when the schedule was vectorized. Returns false without
-     * changing it for scalar RISC-V, nonnumeric results, or when a fixed
-     * rectangular extent of at least one full vector cannot be established.
+     * changing it for scalar RISC-V, unscheduled/inline computations,
+     * nonnumeric results, conflicting tags, or when a fixed rectangular
+     * domain with non-singleton outer loops and a full vector is unproven.
      * Use the same target for CPU code generation.
      */
     bool vectorize(var L, const Halide::Target &target);

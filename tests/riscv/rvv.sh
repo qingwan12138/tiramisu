@@ -16,8 +16,10 @@ objdump=${LLVM_OBJDUMP:-llvm-objdump-14}
     cd reject
     for flag in -riscv-v-vector-bits-min=128 -riscv-v-fixed-length-vector-elen-max=16; do
         rm -f rvv_add_i32.o
-        if HL_LLVM_ARGS="$flag" "$generator" rvv_add_i32 > reject.log 2>&1; then
-            echo "Unexpectedly accepted conflicting $flag" >&2
+        rc=0
+        HL_LLVM_ARGS="$flag" "$generator" rvv_add_i32 > reject.log 2>&1 || rc=$?
+        if [[ $rc != 1 ]]; then
+            echo "Expected a clean rejection of $flag, got exit $rc" >&2
             exit 1
         fi
         grep -F 'Remove conflicting HL_LLVM_ARGS' reject.log
@@ -44,7 +46,7 @@ for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
 done
 
 # The harness and its capability check must run on a scalar CPU, too.
-"$cxx" -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I"$include" -I. \
+"$cxx" -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I"$include" -I"$src/../../include/tiramisu" -I. \
     "$src/rvv_runner.cpp" "${objects[@]}" -pthread -ldl -lm -o check_rvv
 
 for bits in 256 512; do

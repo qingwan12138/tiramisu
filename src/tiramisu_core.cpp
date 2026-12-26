@@ -1208,7 +1208,8 @@ tiramisu::computation *computation::store_at(tiramisu::computation &comp,
 bool computation::vectorize(var L, const Halide::Target &target)
 {
     // Blocks have no schedule or result type of their own.
-    if (!get_schedule() || target.has_unknowns() ||
+    if (!get_schedule() || !should_schedule_this_computation() || is_inline_computation() ||
+        target.has_unknowns() ||
         get_data_type() == p_none || get_data_type() == p_async ||
         (target.arch == Halide::Target::RISCV && !target.has_feature(Halide::Target::RVV)))
         return false;
@@ -1224,6 +1225,14 @@ bool computation::vectorize(var L, const Halide::Target &target)
     if (dim < loop_level_into_dynamic_dimension(0) || dim % 2 != 0)
         return false;
     const int level = dynamic_dimension_into_loop_level(dim);
+    // Splitting would move existing inner tags to the wrong loop level.
+    const auto *f = get_function();
+    const int levels = get_loop_levels_number();
+    for (int l = level; l < levels; ++l) {
+        if (f->should_vectorize(get_name(), l) || f->should_unroll(get_name(), l) ||
+            f->should_parallelize(get_name(), l) || f->should_distribute(get_name(), l))
+            return false;
+    }
     // Inspect the current schedule, including prior transformations. Taking
     // global min and max is safe only when the loop bounds are independent.
     isl_set *iter = intersect_set_with_context(isl_set_copy(get_iteration_domain()));
@@ -1234,16 +1243,25 @@ bool computation::vectorize(var L, const Halide::Target &target)
     }
     isl_set *first = isl_set_lexmin(isl_set_copy(domain));
     isl_set *last = isl_set_lexmax(domain);
-    isl_val *lower = isl_set_plain_get_val_if_fixed(first, isl_dim_set, dim);
-    isl_val *upper = isl_set_plain_get_val_if_fixed(last, isl_dim_set, dim);
-    isl_val *distance = isl_val_sub(upper, lower);
+    auto compare_extent = [first, last](int d, int length) {
+        isl_val *lower = isl_set_plain_get_val_if_fixed(first, isl_dim_set, d);
+        isl_val *upper = isl_set_plain_get_val_if_fixed(last, isl_dim_set, d);
+        isl_val *distance = isl_val_sub(upper, lower);
+        // Both endpoints are inclusive. Reject symbolic bounds.
+        int result = isl_val_is_int(distance) == isl_bool_true
+                         ? isl_val_cmp_si(distance, length - 1) : -1;
+        isl_val_free(distance);
+        return result;
+    };
+    int comparison = compare_extent(dim, lanes);
+    // ISL elides singleton loops. A depth-based tag would then land on a
+    // different loop, whose upper bound could be smaller than the width.
+    for (int l = 0; l < level && comparison >= 0; ++l) {
+        if (compare_extent(loop_level_into_dynamic_dimension(l), 2) < 0)
+            comparison = -1;
+    }
     isl_set_free(first);
     isl_set_free(last);
-    // Both endpoints are inclusive. An unknown distance is not a proof
-    // that the existing split-and-vectorize transformation is safe.
-    const int comparison = isl_val_is_int(distance) == isl_bool_true
-                               ? isl_val_cmp_si(distance, lanes - 1) : -1;
-    isl_val_free(distance);
     if (comparison < 0)
         return false;
     if (comparison == 0)

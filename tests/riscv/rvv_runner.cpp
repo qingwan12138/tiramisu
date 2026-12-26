@@ -4,8 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/auxv.h>
-#include <sys/prctl.h>
+#include "riscv_runtime.h"
 #include <type_traits>
 
 #include "rvv_sizes.h"
@@ -126,23 +125,10 @@ void check_matrix(int seed) {
 
 int main() {
     // Run this guard in an RV64GC translation unit, before entering any RVV object.
-    if (!(getauxval(AT_HWCAP) & (1UL << ('V' - 'A')))) {
-        std::fputs("SKIP: Linux does not advertise the RISC-V V extension\n", stderr);
-        return 77;
-    }
-#ifdef PR_RISCV_V_GET_CONTROL
-    // A Linux thread can have V disabled even when the CPU supports it.
-    const int state = prctl(PR_RISCV_V_GET_CONTROL, 0L, 0L, 0L, 0L);
-    if (state >= 0 && (state & PR_RISCV_V_VSTATE_CTRL_CUR_MASK) == PR_RISCV_V_VSTATE_CTRL_OFF) {
-        std::fputs("SKIP: Linux has disabled vector instructions for this thread\n", stderr);
-        return 77;
-    }
-#endif
-    unsigned long vlenb;
-    asm volatile("csrr %0, 0xc22" : "=r"(vlenb));
-    std::printf("VLEN=%lu\n", vlenb * 8);
-    if (vlenb < 32) {
-        std::fputs("SKIP: the X100 target requires VLEN >= 256\n", stderr);
+    const unsigned bits = tiramisu::runtime::rvv_bits();
+    std::printf("VLEN=%u\n", bits);
+    if (bits < 256) {
+        std::fputs("SKIP: the X100 target requires usable V with VLEN >= 256\n", stderr);
         return 77;
     }
     check_target(rvv_add_i32_metadata());

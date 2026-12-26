@@ -14,6 +14,11 @@ for n in 1 7 8 9 16 17; do
     name="rvv_add_i32_$n"
     rm -f "$name.o" "$name.o.h"
     "$generator" "$name"
+    if (( n >= 8 )); then
+        "${LLVM_OBJDUMP:-llvm-objdump-14}" -d --mattr=+m,+a,+f,+d,+c,+v \
+            --section=".text.$name" "$name.o" > "$name.asm"
+        grep -Eq 'vadd\.vv' "$name.asm"
+    fi
     objects+=("$name.o")
 done
 "${RISCV_CXX:-riscv64-linux-gnu-g++}" -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static \

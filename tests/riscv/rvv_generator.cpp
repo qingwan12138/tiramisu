@@ -15,7 +15,13 @@ void check_fallbacks(const Halide::Target &target) {
     computation param("[n]->{param[i]: 0<=i<n}", expr(1), true, p_int32, f);
     computation offset("[n]->{offset[i]: n<=i<n+16}", expr(1), true, p_int32, f);
     computation triangle("{triangle[j,i]: 0<=i<=j<16}", expr(1), true, p_int32, f);
-    for (auto *c : {&param, &offset, &triangle}) {
+    computation singleton("{singleton[b,i,j]: b=0 and 0<=i<8 and 0<=j<3}", expr(1), true, p_int32, f);
+    computation skipped("{skipped[i]: 0<=i<16}", expr(1), false, p_int32, f);
+    computation inlined("{inlined[i]: 0<=i<16}", expr(1), true, p_int32, f);
+    inlined.set_inline(true);
+    computation tagged("{tagged[i,j]: 0<=i<16 and 0<=j<4}", expr(1), true, p_int32, f);
+    tagged.tag_vector_level(1, 4);
+    for (auto *c : {&param, &offset, &triangle, &singleton, &skipped, &inlined, &tagged}) {
         isl_map *before = isl_map_copy(c->get_schedule());
         const bool scheduled = c->vectorize(i, target);
         const auto unchanged = isl_map_is_equal(before, c->get_schedule());
@@ -49,9 +55,10 @@ void gemm(const std::string &name, const Halide::Target &target) {
     var i("i", 0, rows), j("j", 0, cols), k("k", 0, inner);
     input a("a", {i, k}, p_float32), b("b", {k, j}, p_float32), c("c", {i, j}, p_float32);
     computation scale("scale", {i, j}, c(i, j) * 0.5f);
-    computation update("update", {i, k, j}, c(i, j) + a(i, k) * b(k, j) * 1.5f);
+    computation update("update", {i, j, k}, c(i, j) + a(i, k) * b(k, j) * 1.5f);
 
     // Vectorize independent columns, keeping the reduction over k sequential.
+    update.interchange(j, k);
     if (!update.vectorize(j, target)) {
         ERROR("Expected a vectorized FP32 update", true);
     }
@@ -102,7 +109,7 @@ void two_mm(const std::string &name, const Halide::Target &target) {
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
     if (argc != 2) return 2;
     const std::string name = argv[1];
     tiramisu::init(name);
@@ -132,4 +139,7 @@ int main(int argc, char **argv) {
     } else {
         return 2;
     }
+} catch (const Halide::Error &error) {
+    std::cerr << error.what() << std::endl;
+    return 1;
 }
