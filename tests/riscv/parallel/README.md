@@ -108,7 +108,7 @@ inherited CPU mask intact. Use an empty private output directory. Run
 ~~~bash
 export HL_NUM_THREADS=1
 ./parallel_audit
-./parallel_gemm
+./parallel_gemm 2> verify.log
 ~~~
 
 Expect exit zero and the final marker PASS: X100 parallel GEMM on stderr.
@@ -143,15 +143,32 @@ done
 ~~~
 
 On the workstation, use Python 3.9 or newer with the verified full Git SHA.
+Set KIT and DRIVER to the expected SHA-256 digests of X100-SHA256SUMS and
+driver-inputs.txt from the trusted build. The example assumes an inherited
+CPU mask of 0 through 7, all eligible, and CPU 8 as the first excluded ID.
+Use the corresponding values from the recorded mask and hardware inventory.
 
 ~~~bash
+python3 -I verify-log.py --self-test
+identity=(--commit "$SHA" --kit-sha256 "$KIT" --driver-sha256 "$DRIVER" --cpus 0,1,2,3,4,5,6,7)
+python3 -I verify-log.py "${identity[@]}" --excluded 8 verify.log
+for i in 1 2 3; do
+    python3 -I verify-log.py "${identity[@]}" --excluded 8 \
+        --samples "measurements/$i.csv" "measurements/$i.log"
+done
 python3 -I report-parallel.py --self-test
-python3 -I report-parallel.py --commit "$SHA" measurements/{1,2,3}.csv
+python3 -I report-parallel.py "${identity[@]}" measurements/{1,2,3}.csv
 ~~~
 
-Optionally pass --cpus with a comma-separated ascending list,
---kit-sha256 with the digest of X100-SHA256SUMS, and --driver-sha256 with
-the digest of driver-inputs.txt. This last manifest binds the driver,
+The log check requires the complete ordered matrix, both fallback checks,
+restarts, concurrent callers and final success. It rejects unexpected
+diagnostics, including failed CPU probes. With --samples it also checks
+every raw batch via the adjacent report-parallel.py and matches the run ID,
+CPU order, kernel, governors, validation of both inputs and the final CPU
+probes. Keep the two trusted scripts together. Confirm actual hardware
+and zero exit status independently.
+
+The driver-inputs.txt manifest binds the driver,
 two kernels and runtime objects, flags, compiler and linker versions.
 Check the final executable hashes in build-info.txt separately against
 the verified package. Each parallel-v1 record

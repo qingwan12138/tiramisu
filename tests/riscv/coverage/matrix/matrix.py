@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -23,6 +24,7 @@ QEMU = os.getenv("QEMU_RISCV64", "qemu-riscv64")
 DUMP = os.getenv("LLVM_OBJDUMP", "llvm-objdump-14")
 DIGEST = "10ff5eff8c2cc1ecdf2ffe0c97b757b361ba732ca996f86f23a6cc99a6fd19d3"
 TARGETS = ("host", "rv64", "x100")
+PROBE = "pt_i16_15"
 RUNS = (("host", 0), ("rv64", 0), ("rv64", 128), ("x100", 256), ("x100", 512))
 
 
@@ -67,7 +69,18 @@ def logged(path, cmd, *, cwd, env=None, timeout=300):
                                 timeout=timeout, check=False).returncode
         except subprocess.TimeoutExpired:
             rc = 124
+            log.write(f"\nTIMEOUT after {timeout} seconds\n".encode())
+        except OSError as error:
+            rc = 127
+            log.write(f"\nLAUNCH FAILED {error}\n".encode())
     path.with_suffix(".exit").write_text(f"{rc}\n")
+    if rc < 0:
+        try:
+            reason = signal.Signals(-rc).name
+        except ValueError:
+            reason = f"signal {-rc}"
+        path.with_suffix(".signal.txt").write_text(reason + "\n")
+        print(f"{path.name} terminated by {reason}", file=sys.stderr, flush=True)
     return rc
 
 
@@ -99,14 +112,26 @@ def check_elf(path, target):
 
 
 def audit(path, row, target, runtime):
-    check_elf(path, target)
-    nm = "nm" if target == "host" else "riscv64-linux-gnu-nm"
+    host = target in ("host", "native")
+    check_elf(path, "host" if host else target)
+    nm = "nm" if host else "riscv64-linux-gnu-nm"
     symbols = output(nm, "-g", "--defined-only", path)
     require(bool(re.search(r" halide_malloc$", symbols, re.M)) == runtime, "unexpected runtime")
-    flags = [] if target == "host" else ["--mattr=+m,+a,+f,+d,+c,+v"]
+    flags = [] if host else ["--mattr=+m,+a,+f,+d,+c,+v"]
     asm = output(DUMP, "-d", "--no-show-raw-insn", *flags, path)
     path.with_suffix(".asm").write_text(asm)
     require(f"<{path.stem}>:" in asm, "missing kernel function")
+    if host:
+        features = set(re.findall(rb"x86-64-linux[-_a-zA-Z0-9]*\x00", path.read_bytes()))
+        require(len(features) == 1, "missing or ambiguous host target metadata")
+        name = features.pop()[:-1].decode()
+        path.with_suffix(".target.txt").write_text(name + "\n")
+        if target == "host":
+            expected = "x86-64-linux" + ("" if runtime else "-no_runtime")
+            if row["family"] == "ieee":
+                expected += "-strict_float"
+            require(name == expected, f"unexpected host ISA {name}")
+            require(not re.search(r":\s+v[a-z]|\b[yz]mm[0-9]", asm), "AVX on baseline host")
     if target == "rv64":
         require(not re.search(r":\s+v[a-z]", asm), "unexpected vector instruction")
     if target == "x100" and row["family"] == "point":
@@ -117,7 +142,7 @@ def audit(path, row, target, runtime):
 
 def generate(out, row, target):
     ident = row["id"]
-    name = f"mx_{target}_{ident}"
+    name = f"mx_{'host' if target == 'native' else target}_{ident}"
     work = out / target
     obj = work / (name + ".o")
     ir = work / (name + ".ir")
@@ -161,10 +186,13 @@ def link(out, targets, built):
     work = out / targets[0]
     (work / "kernels.inc").write_text(linked_header(targets, built))
     objects = [obj for (mode, _), obj in built.items() if obj and mode in targets]
-    cmd = [CXX] if host else [RVCC, "-march=rv64gc", "-mabi=lp64d", "-static"]
+    cmd = [CXX, "-march=x86-64"] if host else [RVCC, "-march=rv64gc", "-mabi=lp64d", "-static"]
     cmd.extend(["-std=c++17", "-O2", "-ffp-contract=off", "-I", HOST / "include",
-                "-I", DEPS / "include", "-I", out, "-I", work, SRC / "runner.cpp",
-                *objects, "-pthread", "-ldl", "-lm", "-o", dest])
+                "-I", DEPS / "include", "-I", out, "-I", work, "-c", SRC / "runner.cpp",
+                "-o", work / "runner.o"])
+    compile_file(work / "caller.log", cmd, out)
+    cmd = [CXX] if host else [RVCC, "-march=rv64gc", "-mabi=lp64d", "-static"]
+    cmd.extend([work / "runner.o", *objects, "-pthread", "-ldl", "-lm", "-o", dest])
     compile_file(work / "link.log", cmd, out)
     check_elf(dest, "host" if host else "x100")
     return dest
@@ -215,6 +243,99 @@ def reject_short(out, binary):
         require(rc == 77 and path.read_text() == f"matrix-v1 VLEN={bits}\n", "unsafe X100 dispatch")
 
 
+def fault_instruction(binary, log):
+    """Keep the raw signal result even when the fault is outside the linked image."""
+    match = re.search(r"^FAULT rip=([0-9a-f]+) base=([0-9a-f]+)$",
+                      log.read_text(errors="replace"), re.M)
+    if not match:
+        return
+    pc, base = (int(value, 16) for value in match.groups())
+    if re.search(r"Type: +DYN", binary.with_suffix(".elf").read_text()):
+        pc -= base
+    if pc >= 0:
+        logged(log.with_suffix(".fault.asm"),
+               [DUMP, "-d", f"--start-address={pc}", f"--stop-address={pc + 16}", binary],
+               cwd=binary.parent)
+
+
+def unsupported_native(target, asm, cpu, flags):
+    """Require both OS-visible features on all CPUs and enabled processor state."""
+    needs = {
+        "no_runtime": "", "sse41": "sse4_1", "avx": "avx", "avx2": "avx2 bmi1 bmi2",
+        "f16c": "f16c", "fma": "fma", "avx512": "avx512f avx512cd",
+        "avx512_skylake": "avx512bw avx512vl avx512dq",
+        "avx512_cannonlake": "avx512ifma avx512vbmi",
+        "avx512_sapphirerapids": "avx512_fp16 avx512_bf16 avx512_vnni avx512_vbmi2 "
+                                 "avx512_bitalg avx512_vpopcntdq avx_vnni",
+    }
+    requested, missing = set(), set()
+    for name in target.split("-")[3:]:
+        if name not in needs:
+            missing.add("unrecognized-" + name)
+        else:
+            requested.update(needs[name].split())
+    # VMOVW between an XMM register and a GPR needs AVX512_FP16 even for
+    # an integer-only kernel. Check the actual object as well as its tag.
+    if re.search(r"\bvmovw\b", asm):
+        requested.add("avx512_fp16")
+    if "avx512_fp16" in requested and not cpu["cpuid_7"][3] & (1 << 23):
+        missing.add("CPUID.7.0:EDX[23]")
+    if any(x.startswith("avx512") for x in requested):
+        requested.update(("avx", "avx512f"))
+        if not cpu["cpuid_7"][1] & (1 << 16) or cpu["xcr0"][0] & 0xe6 != 0xe6:
+            missing.add("AVX512-state")
+    if "avx" in requested:
+        if not cpu["cpuid_1"][2] & (1 << 28) or cpu["xcr0"][0] & 6 != 6:
+            missing.add("AVX-state")
+    return sorted(missing | (requested - flags))
+
+
+def native_probe(out, binary, built, rows):
+    """Supplementary reproduction only. Never substitute it for a frozen case."""
+    work = out / "native"
+    work.mkdir()
+    report_path = work / "status.txt"
+    report_path.write_text("FAILED incomplete native probe\n")
+    log = work / "cpu.log"
+    compile_file(log, [binary, "cpu"], out)
+    cpu = {key: [int(v, 16) for v in values] for key, *values in
+           (line.split() for line in log.read_text().splitlines())}
+    require({key: len(values) for key, values in cpu.items()} ==
+            {"cpuid_1": 4, "cpuid_7": 4, "xcr0": 1}, "invalid CPU probe output")
+    cpuinfo = Path("/proc/cpuinfo").read_text()
+    flags = [set(v.split()) for v in re.findall(r"^flags\s*:\s*(.*)$", cpuinfo, re.M)]
+    common = set.intersection(*flags) if flags else set()
+    models = sorted(set(re.findall(r"^model name\s*:\s*(.*)$", cpuinfo, re.M)))
+    (work / "cpu.txt").write_text("\n".join(models) + "\nflags " + " ".join(sorted(common)) + "\n")
+    row = next(row for row in rows if row["id"] == PROBE)
+    _, _, state, obj, detail = generate(out, row, "native")
+    require(state == "BUILT", f"native probe generation failed {detail}")
+    target = obj.with_suffix(".target.txt").read_text().strip()
+    asm = obj.with_suffix(".asm").read_text()
+    (work / "opcodes.asm").write_text(output(DUMP, "-d", obj))
+    missing = unsupported_native(target, asm, cpu, common)
+    info = f"{target} SHA256 {digest(obj)} VMOVW={int('vmovw' in asm)}"
+    if missing:
+        status = f"NOT_RUN unsupported ISA {' '.join(missing)}"
+    else:
+        exe = work / "check-native"
+        report_path.write_text(f"FAILED native probe\n{info}\n")
+        objects = [obj if key == PROBE else path for (t, key), path in built.items()
+                   if t == "host" and path]
+        compile_file(work / "link.log", [CXX, out / "host/runner.o", *objects,
+                     "-pthread", "-ldl", "-lm", "-o", exe], out)
+        check_elf(exe, "host")
+        log = work / "probe.log"
+        rc = logged(log, [exe, "host", PROBE], cwd=out)
+        if rc < 0:
+            fault_instruction(exe, log)
+        require(rc == 0 and log.read_text() == f"BEGIN host {PROBE}\nCASE host {PROBE} PASS\n",
+                f"native probe failed with exit {rc}")
+        status = "PASS"
+    report_path.write_text(f"{status}\n{info}\n")
+    print(f"Supplementary native {PROBE} {status}\n{info}", flush=True)
+
+
 def execute(out, binary, target, bits, rows):
     tag = "host" if target == "host" else f"qemu-{target}-{bits}"
     log = out / (tag + ".log")
@@ -253,6 +374,27 @@ def execute(out, binary, target, bits, rows):
                     fields = line.split()
                     if len(fields) == 4 and fields[3] in ("PASS", "FAIL", "UNBUILT"):
                         results[fields[2]] = fields[3]
+        if target == "host" and rc < 0:
+            fault_instruction(binary, log)
+            # Preserve the original failed run. Only try never-entered ids
+            # in isolated processes, so a second fault cannot hide the rest.
+            work = out / "host/remaining"
+            work.mkdir()
+            for row in rows:
+                key = row["id"]
+                if key in results:
+                    continue
+                result = work / (key + ".log")
+                status = logged(result, [binary, "host", key], cwd=out)
+                if status < 0:
+                    fault_instruction(binary, result)
+                lines = result.read_text(errors="replace")
+                if lines == f"BEGIN host {key}\nCASE host {key} UNBUILT\n":
+                    results[key] = "UNBUILT"
+                elif status == 0 and lines == f"BEGIN host {key}\nCASE host {key} PASS\n":
+                    results[key] = "PASS"
+                else:
+                    results[key] = "FAIL"
         return results, False
     print(f"{tag} {lines[-1]}", flush=True)
     return results, True
@@ -323,6 +465,9 @@ def build(out):
                 if t in targets:
                     results[t, bits], verified[t, bits] = execute(out, binary, t, bits, rows)
                     success &= verified[t, bits]
+                    report(out, rows, objects, results, verified)
+            if "host" in targets:
+                native_probe(out, binary, built, rows)
         except (ValueError, OSError, subprocess.CalledProcessError) as error:
             print(f"matrix-v1 {targets}: {error}", file=sys.stderr)
             success = False

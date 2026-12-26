@@ -58,6 +58,7 @@ echo "Parallel worker policy, affinity, faults and stress"
 "$cxx" "${common[@]}" -Wall -Wextra -Werror "$src/runtime_test.cpp" -o runtime_test
 timeout 90 ./runtime_test
 python3 -I "$src/report-parallel.py" --self-test
+python3 -I "$src/verify-log.py" --self-test
 
 # Generate one existing parallel tag against the installed compiler. Exercise
 # Halide's own pool in its own process before testing the independent dispatcher.
@@ -127,7 +128,7 @@ done
 riscv64-linux-gnu-nm -S --defined-only check_parallel > symbols.txt
 (cd inner && python3 -I "$src/../check-block-code.py" ../symbols.txt ../translated.log gemm_wide_plain_rvv.o)
 
-cp "$src"/{README.md,report-parallel.py} board/
+cp "$src"/{README.md,report-parallel.py,verify-log.py} board/
 cp inner/{LICENSE,Halide-LICENSE.txt} board/
 {
     head -n 5 inner/build-info.txt

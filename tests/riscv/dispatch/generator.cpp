@@ -17,7 +17,7 @@ int main(int argc, char **argv) try {
     const std::string name = "dynamic_" + example + "_" + mode;
     init(name);
     using T = Halide::Target;
-    auto target = mode == "host" ? Halide::get_host_target() :
+    auto target = mode == "host" ? T(T::Linux, T::X86, 64) :
                   mode == "scalar" ? T(T::Linux, T::RISCV, 64) : spacemit_x100_target();
     target.set_feature(T::StrictFloat);
     if (mode != "host" || example != "product") target.set_feature(T::NoRuntime);

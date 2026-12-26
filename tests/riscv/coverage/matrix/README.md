@@ -29,6 +29,24 @@ roles, types and ranks before each call. Build checks cover the ELF ABI,
 runtime definitions, scalar instructions, vector stores at full widths,
 and a QEMU translation trace for the linked vector schedule.
 
+The host reference uses the explicit x86-64 Linux baseline for both the
+generator's output and the caller. Each host object must carry this target
+with only its prescribed runtime and floating point flags. The audit
+rejects AVX instructions. All 104 reference cases keep the same inputs,
+guard pages, schedules and checks on machines with different extensions.
+
+An additional diagnostic reproduces the native lowering of `pt_i16_15`
+under `native/` with the same function name and ABI. A prior native build
+terminated with SIGILL in this case. Its object contained VMOVW, which
+needs AVX512_FP16 even for an integer kernel. That run did not record the
+faulting PC. The diagnostic saves raw instruction bytes, target metadata,
+CPUID leaves 1 and 7, XCR0 and the Linux feature intersection across CPUs.
+Before linking or calling the native object, it checks OS support and
+processor state, including the FP16 bit when VMOVW is present. Unknown or
+absent features produce `NOT_RUN` in `native/status.txt` with the reasons.
+An eligible probe must pass the same guarded test. Its status is separate
+from the portable denominator.
+
 `objects.csv` records build status and per-object hashes. `results.csv`
 retains each id for each execution configuration. In `summary.csv`, the
 host uses 0 as a placeholder for VLEN. The two scalar QEMU runs use V
@@ -38,7 +56,11 @@ Each row reports built, executed, passed, failed and unexecuted counts.
 Require `verified=1` and a successful build. Missing records, wrong counts,
 dispatch failures and invalid traces fail the build. No runs are timed.
 
-On a build failure, inspect the target subdirectory for the object's
+On a fatal host signal, keep the original log, negative exit status and
+signal name. SIGILL, SIGBUS, SIGSEGV and SIGFPE also report the instruction
+pointer and image base for disassembly. Unentered host cases run in separate
+processes with logs in `host/remaining/`. The initial failure still fails
+verification. On a build failure, inspect the target subdirectory for the object's
 `.cmd`, `.exit`, `.ir`, `.elf` and `.asm` files. An id can be selected for
 diagnosis after linking. For example, from the output directory run
 

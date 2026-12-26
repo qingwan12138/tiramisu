@@ -245,7 +245,16 @@ def inspect(path, linked):
         yield row
 
 
-PLAN_FIELDS = ("split", "choice", "reason", "version", "lanes", "rows", "groups", "generation_ns", "peak_kib")
+DECISION = ("choice", "reason", "version", "lanes", "rows", "groups")
+PLAN_FIELDS = ("split", *DECISION, "generation_ns", "peak_kib")
+
+
+def check_decision(ir, plan):
+    records = [line for line in ir.splitlines() if line.startswith("DECISION ")]
+    expected = []
+    if plan["request"] in VARIANTS[4:]:
+        expected.append("DECISION " + " ".join(plan[key] for key in DECISION))
+    require(records == expected, "generator decision and plans.csv differ")
 
 
 def plan_fields(info, plan):
@@ -260,8 +269,10 @@ def plan_fields(info, plan):
     require(plan["choice"] in allowed, "unexpected schedule choice")
     if request in VARIANTS[4:7]:
         require(plan["choice"] == ("plain" if info["n"] < 8 else request), "explicit tile changed")
-    for key in ("lanes", "rows", "groups", "generation_ns", "peak_kib"):
+    for key in ("lanes", "rows", "groups"):
         require(re.fullmatch("[0-9]+", plan[key]), f"bad {key}")
+    for key in ("generation_ns", "peak_kib"):
+        require(re.fullmatch("[1-9][0-9]*", plan[key]), f"bad {key}")
     index = list(SHAPES).index(info["shape"])
     split = "development" if index < 3 else "regression" if index < 6 else "heldout"
     require(plan["split"] == split, "incorrect dataset split")
@@ -270,7 +281,13 @@ def plan_fields(info, plan):
 
 def load_plans(path, expected):
     with path.open(encoding="ascii", newline="") as source:
-        rows = list(csv.DictReader(source, strict=True))
+        reader = csv.DictReader(source, strict=True)
+        fields = {"shape", "m", "n", "k", "request", "text_bytes", "object_bytes", "object_sha256",
+                  *PLAN_FIELDS}
+        header = reader.fieldnames or []
+        require(set(header) == fields and len(header) == len(fields), "unexpected plans.csv header")
+        rows = list(reader)
+        require(all(None not in row and None not in row.values() for row in rows), "bad plans.csv row length")
     entries = {f"block_{r.get('shape')}_{r.get('request')}": r for r in rows}
     require(len(rows) == len(entries) and set(entries) == expected, "unexpected or duplicate plan rows")
     return entries, sha256(path.read_bytes()).hexdigest()
@@ -295,6 +312,8 @@ def audit(symbols, log, objects, historical):
         try:
             detail = list(inspect(files[symbol], linked.get(symbol)))
             plan = plan_fields(detail[0], plans.get(symbol))
+            if plans:
+                check_decision(files[symbol].with_suffix(".ir").read_text(encoding="utf-8"), plans[symbol])
         except (ValueError, struct.error) as exc:
             raise ValueError(f"{symbol}: {exc}") from exc
         if not historical:
@@ -364,8 +383,14 @@ def self_test():
                 split="development", version="v1", lanes="8", rows="4", groups="2",
                 generation_ns="12345", peak_kib="900")
     test.assertEqual(plan_fields(info, plan)["choice"], "r4g2")
+    decision = "DECISION r4g2 selected v1 8 4 2\n"
+    check_decision(decision, plan)
+    test.assertRaises(ValueError, check_decision, "", plan)
+    test.assertRaises(ValueError, check_decision, decision * 2, plan)
+    for key in ("choice", "reason", "version", "lanes", "rows", "groups"):
+        test.assertRaises(ValueError, check_decision, decision, {**plan, key: "changed"})
     for key, value in (("object_sha256", "b"*64), ("request", "r4g2"), ("text_bytes", "1"),
-                       ("generation_ns", "-1"), ("k", "97"), ("choice", "automatic")):
+                       ("generation_ns", "-1"), ("peak_kib", "0"), ("k", "97"), ("choice", "automatic")):
         test.assertRaises(ValueError, plan_fields, info, {**plan, key: value})
     print("PASS: select-v1 symbol, translation, reduction, spill and loop checks")
 

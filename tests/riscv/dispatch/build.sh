@@ -18,6 +18,8 @@ mkdir -- "$1"
 cd "$1"
 flags=(-std=c++17 -O2 -fno-lto -I"$host/include" -I"$deps/include")
 libs=(-pthread -ldl -lm)
+"$cc" -std=c++17 -O2 -Wall -Wextra -Werror -I"$host/include" "$src/view-test.cpp" -o view_test
+./view_test
 "$cc" "${flags[@]}" "$src/generator.cpp" -o generator -L"$host/lib" -L"$deps/lib" \
     -Wl,-rpath-link,"$deps/lib" -ltiramisu -lHalide -lisl "${libs[@]}"
 objects=()

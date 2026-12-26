@@ -382,14 +382,19 @@ int main(int argc, char **argv) try {
     if (argc != 3) return 2;
     const std::string mode = argv[1];
     Halide::Target target;
-    if (mode == "host") target = Halide::get_host_target();
+    // The portable reference must not inherit CPU-specific extensions from
+    // whichever host generated the artifacts. Reproduce native lowering in
+    // a separate directory with exactly the same kernel name and inputs.
+    if (mode == "host") target = Halide::Target(Halide::Target::Linux, Halide::Target::X86, 64);
+    else if (mode == "native" && std::string_view(argv[2]) == "pt_i16_15")
+        target = Halide::get_host_target();
     else if (mode == "rv64") target = Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64);
     else if (mode == "x100") target = tiramisu::spacemit_x100_target();
     else return 2;
 
     for (const auto &s : cases) {
         if (std::string_view(argv[2]) != s.id) continue;
-        const std::string name = "mx_" + mode + "_" + s.id;
+        const std::string name = "mx_" + (mode == "native" ? "host" : mode) + "_" + s.id;
         tiramisu::init(name);
         // One native runtime per link. All X100 calls use the RV64GC one.
         if (mode == "x100" || &s != &cases[0]) target.set_feature(Halide::Target::NoRuntime);

@@ -49,8 +49,11 @@ records. text_bytes is the individual kernel's executable section. ir_bytes
 includes any generator output captured with the IR.
 
 When plans.csv is present in the working directory, the selection audit
-checks its complete key set, request, split, dimensions, allowed choices,
-object SHA-256, and object and symbol sizes. It includes the manifest
+checks its complete column and key sets, request, split, dimensions,
+allowed choices, positive generation time and memory usage, object SHA-256,
+and object and symbol sizes. For each explicit tile and automatic request,
+the six decision fields must match the generator's DECISION line in the
+corresponding .ir file. Control variants omit that line. It includes the manifest
 digest, selected schedule, reason, planner version, lanes, tile parameters,
 generation time in nanoseconds and peak KiB on every matching row. These
 generation costs apply once per object. Standalone audits without the

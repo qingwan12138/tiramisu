@@ -25,6 +25,8 @@ mkdir "$stage"/{evidence,board}
     g++ --version
     riscv64-linux-gnu-g++ --version
     qemu-riscv64 --version
+    xz --version
+    python3 --version
     echo "Modules $*"
     sha256sum "$base/prefix/include/Halide.h" build/host-install/lib/libtiramisu.so
 } > "$stage/evidence/build-info.txt"
@@ -37,9 +39,12 @@ pack() {
         test -z "$(find . -type l -print -quit)"
         find . -type f ! -path ./SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
         sha256sum --quiet --strict -c SHA256SUMS
-        tar -czf "$ready/$kind.tar.gz" .
+        # Most of these executables carry the same static libc/runtime.
+        # A single xz stream retains the dictionary across ELF boundaries.
+        XZ_OPT="-6 -T1" tar --sort=name --numeric-owner --owner=0 --group=0 \
+            -cJf "$ready/$kind.tar.xz" .
         cd "$ready"
-        sha256sum "$kind.tar.gz" | tee "$kind.tar.gz.sha256"
+        sha256sum "$kind.tar.xz" | tee "$kind.tar.xz.sha256"
     )
 }
 rc=0
@@ -77,5 +82,21 @@ done
 pack evidence
 test "$(git rev-parse HEAD)" = "$sha"
 git diff --quiet HEAD --
-if (( rc == 0 )); then pack board; fi
+validate() {
+    local kind=$1 digest
+    shift
+    digest=$(cut -d ' ' -f 1 "$ready/$kind.tar.xz.sha256")
+    python3 -I "$src/check-apps.py" "$ready/$kind.tar.xz" --commit "$sha" --digest "$digest" "$@"
+}
+validate evidence --evidence --modules "$@"
+if (( rc == 0 )); then
+    pack board
+    validate board --modules "$@"
+    if python3 -I "$src/check-apps.py" "$ready/board.tar.xz" --commit "$sha" \
+        --digest "$(cut -d ' ' -f 1 "$ready/evidence.tar.xz.sha256")" --modules "$@" 2> "$stage/refusal.log"; then
+        echo "Wrong application digest accepted" >&2
+        exit 1
+    fi
+    grep -q 'wrong archive digest' "$stage/refusal.log"
+fi
 exit "$rc"

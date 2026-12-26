@@ -5,6 +5,56 @@
 #include "spec.h"
 #include "kernels.inc"
 
+#if defined(__x86_64__) && !defined(__riscv)
+#include <cpuid.h>
+#include <signal.h>
+#include <ucontext.h>
+
+namespace {
+// Probe from the baseline caller, before invoking any native AOT function,
+// including its metadata entry point. XGETBV needs OSXSAVE in CPUID.1:ECX.
+int host_capabilities() {
+    unsigned a, b, c, d;
+    for (const auto leaf : {1U, 7U}) {
+        if (!__get_cpuid_count(leaf, 0, &a, &b, &c, &d)) a = b = c = d = 0;
+        std::printf("cpuid_%u %08x %08x %08x %08x\n", leaf, a, b, c, d);
+        if (leaf == 1) {
+            unsigned lo = 0, hi = 0;
+            if (c & (1U << 27)) asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            std::printf("xcr0 %08x%08x\n", hi, lo);
+        }
+    }
+    return 0;
+}
+
+// Only async-signal-safe operations are allowed here. Report the faulting
+// instruction and image base, then deliver the original fatal signal.
+extern "C" char __executable_start;
+void host_fault(int signal, siginfo_t *, void *context) {
+    auto *uc = static_cast<ucontext_t *>(context);
+    char msg[] = "FAULT rip=0000000000000000 base=0000000000000000\n";
+    auto hex = [](char *p, uintptr_t value) {
+        for (int i = 15; i >= 0; --i, value >>= 4) p[i] = "0123456789abcdef"[value & 15];
+    };
+    hex(msg + 10, static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]));
+    hex(msg + 32, reinterpret_cast<uintptr_t>(&__executable_start));
+    const auto result = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void)result;
+    raise(signal);
+}
+
+bool watch_host() {
+    struct sigaction action{};
+    action.sa_sigaction = host_fault;
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    for (const int sig : {SIGILL, SIGBUS, SIGSEGV, SIGFPE})
+        if (sigaction(sig, &action, nullptr)) return false;
+    return true;
+}
+}  // namespace
+#endif
+
 namespace matrix {
 
 template<typename T, typename U>
@@ -409,6 +459,8 @@ int main(int argc, char **argv) {
     const int vector = matrix::suite("x100", x100_table, selected);
     return scalar || vector;
 #else
+    if (mode == "cpu" && argc == 2) return host_capabilities();
+    if (!watch_host()) return 1;
     if (mode != "host") return 2;
     return matrix::suite("host", host_table, selected);
 #endif
