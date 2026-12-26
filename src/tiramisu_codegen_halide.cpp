@@ -4061,6 +4061,12 @@ void function::gen_halide_obj(const std::string &obj_file_name, Halide::Target::
 void function::compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
                                   hardware_architecture_t hw_architecture, bool gen_python) const
 {
+    if (target.has_unknowns() || (target.bits != 32 && target.bits != 64)) {
+        ERROR("AOT requires a known OS, architecture and 32 or 64 bits: " << target.to_string(), true);
+    }
+    if (target.has_feature(Halide::Target::JIT)) {
+        ERROR("AOT cannot use the Halide JIT feature: " << target.to_string(), true);
+    }
     if (!target.supported()) {
         ERROR("The linked Halide library does not support " << target.to_string()
               << ". Enable the corresponding backend in both LLVM and Halide.", true);

@@ -1612,7 +1612,7 @@ void function::add_iterator_name(const std::string &iteratorName)
   * \p os indicates the target operating system.
   * \p arch indicates the architecture of the target (the instruction set).
   * \p bits indicate the bit-width of the target machine.
-  *    must be 0 for unknown, or 32 or 64.
+  *    must be 32 or 64 for AOT compilation.
   * For a full list of supported value for \p os and \p arch please
   * check the documentation of Halide::Target
   * (http://halide-lang.org/docs/struct_halide_1_1_target.html).

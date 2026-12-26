@@ -142,6 +142,7 @@ void init();
 /** Generate a CPU object for an explicit Halide target, including its exact feature set.
  *  For example, use Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64)
  *  for RV64 Linux. This does not change the default target for other calls.
+ *  Pass a Target object. A raw string literal converts to the legacy CUDA bool.
  */
 void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
              const Halide::Target &target, bool gen_python = false);
@@ -1171,7 +1172,7 @@ public:
       * \p arch indicates the architecture of the target (the instruction set).
       *
       * \p bits indicate the bit-width of the target machine.
-      *    must be 0 for unknown, or 32 or 64.
+      *    must be 32 or 64 for AOT compilation.
       * \p hw_architecture indicate the hardware architecture, it has to be one
       *    of arch_flexnlp, arch_cpu, arch_nvidia_gpu.
       * For a full list of supported values for \p os and \p arch please

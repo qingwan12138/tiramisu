@@ -2,7 +2,7 @@ add_executable(riscv_aot_generator generator.cpp)
 target_link_libraries(riscv_aot_generator PRIVATE tiramisu)
 
 get_target_property(runtime_includes Halide::Runtime INTERFACE_INCLUDE_DIRECTORIES)
-find_path(RISCV_HALIDE_INCLUDE HalideBuffer.h HINTS ${runtime_includes} REQUIRED)
+find_path(RISCV_HALIDE_INCLUDE HalideBuffer.h HINTS ${runtime_includes} NO_DEFAULT_PATH REQUIRED)
 
 foreach(platform IN ITEMS host rv64)
     add_test(NAME riscv_aot_${platform}

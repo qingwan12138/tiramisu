@@ -8,23 +8,39 @@ namespace {
 
 void emit(const std::vector<buffer *> &args, const std::string &name, bool host) {
     const std::string path = name + ".o";
-    if (host) {
-        tiramisu::codegen(args, path);
-        return;
-    }
-
     using Target = Halide::Target;
     const Target rv64(Target::Linux, Target::RISCV, 64);
     if (name == "add_legacy") {
-        // Exercise the original overload that used to overwrite the target.
         auto *f = global::get_implicit_function();
-        f->set_arguments(args);
-        f->gen_time_space_domain();
-        f->gen_isl_ast();
-        f->gen_halide_stmt();
-        f->gen_halide_obj(path, rv64.os, rv64.arch, rv64.bits);
+        if (f->get_halide_ir(args, host ? Halide::get_host_target() : rv64).empty()) {
+            ERROR("Empty Halide IR", true);
+        }
+        if (host) {
+            f->gen_halide_obj(path);
+        } else {
+            // The original overload used to silently emit host code.
+            f->gen_halide_obj(path, rv64.os, rv64.arch, rv64.bits);
+            // A cross build must not change subsequent host calls in the same process.
+            f->gen_halide_obj("after_cross.o");
+        }
+    } else if (host) {
+        tiramisu::codegen(args, path);
+    } else if (name == "gemm_swapped") {
+        tiramisu::codegen(args, path, rv64.with_feature(Target::StrictFloat));
+    } else if (name == "bad_bits") {
+        tiramisu::codegen(args, path, Target(Target::Linux, Target::RISCV, 16));
+    } else if (name == "bad_jit") {
+        tiramisu::codegen(args, path, rv64.with_feature(Target::JIT));
+    } else if (name == "unknown") {
+        tiramisu::codegen(args, path, Target());
     } else {
         tiramisu::codegen(args, path, rv64);
+    }
+}
+
+void check_level(computation &c, const std::string &dim, int level) {
+    if (c.get_loop_level_number_from_dimension_name(dim) != level) {
+        ERROR("Unexpected loop level for " << c.get_name() << "." << dim, true);
     }
 }
 
@@ -33,7 +49,9 @@ void vector_add(const std::string &name, bool host) {
     input a("a", {i}, p_int32), b("b", {i}, p_int32);
     computation sum("sum", {i}, a(i) + b(i));
     if (name == "add_unrolled") {
-        sum.unroll(i, 4);
+        var io("io"), ii("ii");
+        sum.unroll(i, 4, io, ii);
+        check_level(sum, "ii", 1);
     }
     buffer x("x", {length}, p_int32, a_input);
     buffer y("y", {length}, p_int32, a_input);
@@ -51,8 +69,11 @@ void gemm(const std::string &name, bool host) {
     computation update("update", {i, j, k}, c(i, j) + a(i, k) * b(k, j) * 1.5);
     if (name == "gemm_tiled") {
         update.tile(i, j, 4, 4);
+        check_level(update, "k", 4);
     } else if (name == "gemm_swapped") {
         update.interchange(j, k);
+        check_level(update, "k", 1);
+        check_level(update, "j", 2);
     }
     scale.then(update, computation::root);
     buffer x("x", {rows, inner}, p_float64, a_input);
@@ -77,6 +98,9 @@ void two_mm(const std::string &name, bool host) {
     if (name == "two_mm_scheduled") {
         first.tile(i, l, 4, 3);
         second.interchange(j, l);
+        check_level(first, "k", 4);
+        check_level(second, "l", 1);
+        check_level(second, "j", 2);
     }
     zero.then(first, computation::root).then(scale, computation::root).then(second, computation::root);
     buffer x("x", {rows, inner}, p_float64, a_input);
@@ -105,7 +129,8 @@ int main(int argc, char **argv) {
     const bool host = std::string(argv[1]) == "host";
     const std::string name = argv[2];
     tiramisu::init(name);
-    if (name == "add_plain" || name == "add_unrolled" || name == "add_legacy") {
+    if (name == "add_plain" || name == "add_unrolled" || name == "add_legacy" ||
+        name == "bad_bits" || name == "bad_jit" || name == "unknown") {
         vector_add(name, host);
     } else if (name == "gemm_plain" || name == "gemm_tiled" || name == "gemm_swapped") {
         gemm(name, host);

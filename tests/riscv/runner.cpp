@@ -30,15 +30,12 @@ void check_target(const halide_filter_metadata_t *md) {
     std::printf("%s: %s\n", md->name, md->target);
 #ifdef __riscv
     static_assert(__riscv_xlen == 64, "expected RV64");
-    const std::string expected = std::string(md->name) == "add_legacy"
-                                     ? "riscv-64-linux-large_buffers"
-                                     : "riscv-64-linux";
+    std::string expected = "riscv-64-linux";
+    if (std::string(md->name) == "add_legacy") expected += "-large_buffers";
+    if (std::string(md->name) == "gemm_swapped") expected += "-strict_float";
     require(target == expected, md->name, "incorrect RV64 target or features");
 #else
-    require(target.find("x86-64-linux") == 0 &&
-            target.find("-avx") != std::string::npos &&
-            target.find("-sse41") != std::string::npos &&
-            target.find("-large_buffers") != std::string::npos,
+    require(target == "x86-64-linux-avx-large_buffers-sse41",
             md->name, "changed x86 defaults");
 #endif
 }
@@ -53,7 +50,8 @@ void check_add(decltype(&add_plain) kernel, const halide_filter_metadata_t *md) 
     }
     require(kernel(a.raw_buffer(), b.raw_buffer(), result.raw_buffer()) == 0, md->name, "kernel error");
     for (int i = 0; i < length; ++i) {
-        require(result(i) == a(i) + b(i), md->name, "incorrect sum");
+        require(a(i) == i * i - 200 && b(i) == 3 - 11 * i, md->name, "modified input");
+        require(result(i) == i * i - 11 * i - 197, md->name, "incorrect sum");
     }
 }
 

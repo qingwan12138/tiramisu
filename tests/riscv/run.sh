@@ -26,16 +26,33 @@ case "$platform" in
 esac
 
 check_elf() {
-    local header
+    local header expected=${2:-$machine}
     header=$(readelf -h "$1")
     if ! grep -Eq 'Class: +ELF64' <<< "$header" ||
-       ! grep -Eq "Machine: +$machine$" <<< "$header" ||
-       [[ $platform == rv64 && $header != *"double-float ABI"* ]]; then
+       ! grep -Eq "Machine: +$expected$" <<< "$header" ||
+       [[ $expected == RISC-V && $header != *"double-float ABI"* ]]; then
         echo "Wrong target or ABI for $1" >&2
         echo "$header" >&2
         exit 1
     fi
 }
+
+check_rejection() {
+    local log
+    rm -f "$1.o" "$1.o.h"
+    if log=$("$generator" rv64 "$1" 2>&1) || [[ $log != *"$2"* || -e $1.o || -e $1.o.h ]]; then
+        echo "Unexpected result for $1: $log" >&2
+        exit 1
+    fi
+    echo "Rejected invalid target: $1"
+}
+
+if [[ $platform == rv64 ]]; then
+    check_rejection unknown "AOT requires a known OS"
+    check_rejection bad_bits "AOT requires a known OS"
+    check_rejection bad_jit "AOT cannot use the Halide JIT feature"
+    rm -f after_cross.o after_cross.o.h
+fi
 
 objects=()
 for name in add_plain add_legacy add_unrolled gemm_plain gemm_tiled gemm_swapped two_mm_plain two_mm_scheduled; do
@@ -46,6 +63,11 @@ for name in add_plain add_legacy add_unrolled gemm_plain gemm_tiled gemm_swapped
     check_elf "$name.o"
     objects+=("$name.o")
 done
+
+if [[ $platform == rv64 ]]; then
+    check_elf after_cross.o "Advanced Micro Devices X86-64"
+    rm -f after_cross.o after_cross.o.h
+fi
 
 "$cxx" -std=c++17 -O2 "${flags[@]}" -I"$include" -I. "$src/runner.cpp" \
     "${objects[@]}" -pthread -ldl -lm -o check_aot

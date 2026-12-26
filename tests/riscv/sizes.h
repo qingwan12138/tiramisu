@@ -1,8 +1,8 @@
 #pragma once
 
-// Distinct extents make transposition and stride errors visible.
-constexpr int length = 36;
-constexpr int rows = 8;
+// Exercise both full and partial tiles, and an unrolled loop with a tail.
+constexpr int length = 37;
+constexpr int rows = 9;
 constexpr int inner = 10;
-constexpr int middle = 6;
-constexpr int cols = 12;
+constexpr int middle = 7;
+constexpr int cols = 11;
