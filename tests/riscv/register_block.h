@@ -71,6 +71,11 @@ bool register_block(stages &keep, const std::string &prefix, computation &seed,
         stage.store_in(&out, {i, j});
         if (width == lanes && !stage.vectorize(axes.back(), target))
             throw std::runtime_error("Expected a complete independent vector group");
+        // Only a separately constructed, exact, contiguous residual domain
+        // can use this narrower tag. Never round it up or overlap the last
+        // full group: these stores update an existing reduction.
+        if (width > 1 && width < lanes)
+            stage.tag_vector_level(axes.back(), width);
         if (height > 1 && tile.unroll_rows) stage.tag_unroll_level(row_level);
         if (groups > 1 && tile.unroll_groups) stage.tag_unroll_level(group_level);
         previous->then(stage, computation::root);

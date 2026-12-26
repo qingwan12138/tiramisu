@@ -1,6 +1,6 @@
-#include "register_block.h"
 #include <iostream>
 #include <regex>
+#include "register_block.h"
 
 using namespace tiramisu;
 
