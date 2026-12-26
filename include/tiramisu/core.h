@@ -945,7 +945,6 @@ private:
     void prepare_halide_stmt(const std::vector<tiramisu::buffer *> &arguments, bool gen_cuda_stmt);
     void compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
                             hardware_architecture_t hw_architecture, bool gen_python) const;
-    
 
 public:
 
@@ -1203,6 +1202,7 @@ public:
       */
     void gen_halide_obj(const std::string &obj_file_name, const tiramisu::hardware_architecture_t hw_architecture, bool gen_python = false) const;
 
+    /** Inspect the partially lowered statement without compiling a module. */
     std::string get_halide_ir(const std::vector<tiramisu::buffer *> &arguments);
     std::string get_halide_ir(const std::vector<tiramisu::buffer *> &arguments,
                               const Halide::Target &target);

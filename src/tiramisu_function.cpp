@@ -1646,29 +1646,8 @@ std::string function::get_halide_ir(const std::vector<tiramisu::buffer *> &argum
                                     const Halide::Target &t)
 {
     prepare_halide_stmt(arguments, false);
-
-    std::vector<Halide::Argument> fct_arguments;
-
-    for (const auto &buf : this->function_arguments)
-    {
-        Halide::Argument buffer_arg(
-                buf->get_name(),
-                halide_argtype_from_tiramisu_argtype(buf->get_argument_type()),
-                halide_type_from_tiramisu_type(buf->get_elements_type()),
-                buf->get_n_dims(), Halide::ArgumentEstimates{});
-
-        fct_arguments.push_back(buffer_arg);
-    }
-
-
     auto s = this->get_halide_stmt();
-
-
-    Halide::Module result_module(this->get_name(), t); 
-    size_t initial_lowered_function_count = result_module.functions().size();
     std::map<std::string, Halide::Internal::Function> env;
-    Halide::Internal::Function dummy;
-    std::vector<Halide::Internal::Function> outputs = {dummy,};
     s = sliding_window(s, env);
     s = uniquify_variable_names(s);
     s = simplify(s, false);
