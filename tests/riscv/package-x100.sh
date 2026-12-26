@@ -69,9 +69,12 @@ riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     rvv_runner.cpp "${objects[@]}" -pthread -ldl -lm -o relinked
 qemu-riscv64 -cpu "$cpu" ./relinked
 qemu-riscv64 -cpu "$cpu" ./check_stencil
-riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -DSTENCIL_REQUIRES_RVV -I. \
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     stencil_check.cpp stencil.o -pthread -ldl -lm -o relinked_stencil
 qemu-riscv64 -cpu "$cpu" ./relinked_stencil
+rc=0
+qemu-riscv64 -cpu rv64,v=false ./relinked_stencil || rc=$?
+[[ $rc == 77 ]]
 qemu-riscv64 -cpu "$cpu" ./check_rvv_types
 riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     rvv_types.cpp "${widths[@]}" -pthread -ldl -lm -o relinked_types

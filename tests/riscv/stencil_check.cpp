@@ -6,7 +6,8 @@
 #include "stencil_size.h"
 
 int main() {
-#ifdef STENCIL_REQUIRES_RVV
+    // The packaged object uses RVV. Guard it even for a manual RV64GC relink.
+#if defined(__riscv) && !defined(STENCIL_SCALAR)
     if (tiramisu::runtime::rvv_bits() < 256) return 77;
 #endif
     using Halide::Runtime::Buffer;

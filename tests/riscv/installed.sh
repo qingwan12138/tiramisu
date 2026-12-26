@@ -20,8 +20,10 @@ if [[ $mode != host ]]; then
     cxx=${RISCV_CXX:-riscv64-linux-gnu-g++}
     flags=(-march=rv64gc -mabi=lp64d -static)
 fi
-if [[ $mode == x100 ]]; then
-    flags+=(-DSTENCIL_REQUIRES_RVV)
+if [[ $mode == rv64 ]]; then
+    # Only the explicitly scalar object can omit the vector guard on RV64.
+    flags+=(-DSTENCIL_SCALAR)
+elif [[ $mode == x100 ]]; then
     "${LLVM_OBJDUMP:-llvm-objdump-14}" -d --mattr=+m,+a,+f,+d,+c,+v --no-show-raw-insn \
         --section=.text.stencil stencil.o > stencil.asm
     grep -Eq 'vf(add|macc|madd)\.v[fv]' stencil.asm
@@ -34,13 +36,16 @@ fi
 qemu=${QEMU_RISCV64:-qemu-riscv64}
 case "$mode" in
     host) ./check_stencil ;;
-    rv64) "$qemu" -cpu rv64,v=false ./check_stencil ;;
+    # Jammy's QEMU lacks the v property. The plain rv64 model works on both releases.
+    rv64) "$qemu" -cpu rv64 ./check_stencil ;;
     x100)
         for bits in 256 512; do
             "$qemu" -cpu "rv64,v=true,vext_spec=v1.0,vlen=$bits,elen=64" ./check_stencil
         done
-        rc=0
-        "$qemu" -cpu rv64,v=false ./check_stencil || rc=$?
-        [[ $rc == 77 ]]
+        for cpu in rv64,v=false rv64,v=true,vext_spec=v1.0,vlen=128,elen=64; do
+            rc=0
+            "$qemu" -cpu "$cpu" ./check_stencil || rc=$?
+            [[ $rc == 77 ]]
+        done
         ;;
 esac
