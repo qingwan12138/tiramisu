@@ -1,0 +1,104 @@
+# RV64 Linux ahead-of-time compilation
+
+Tiramisu and Halide run on an x86-64 Linux host. LLVM emits RV64GC objects
+using the LP64D ABI. A RISC-V linker combines them with a small C++ harness.
+The resulting executable runs without the host compiler libraries. These
+single-threaded tests target the scalar baseline for SpacemiT K3 X100.
+They do not use RVV, vendor instructions, JIT execution or board timing.
+
+## Try the board package
+
+The **RISC-V AOT** workflow on the `riscv` branch publishes the
+`rv64gc-lp64d` artifact after both sets of correctness checks pass.
+Extract the GitHub artifact and copy its tarball to an RV64GC Linux board.
+In an empty directory on the board, run
+
+```sh
+tar -xzf rv64gc-lp64d.tar.gz
+sha256sum -c SHA256SUMS
+HL_NUM_THREADS=1 ./check_aot
+```
+
+A successful run exits with zero and ends with `PASS: 8 AOT kernels`.
+The archive includes each kernel's object and C header, the test harness
+source and dimensions, and a build record with commit IDs, tool versions
+and ELF attributes. The same binary can run on the host with
+`HL_NUM_THREADS=1 qemu-riscv64 -cpu rv64 ./check_aot`.
+Emulated results establish functional correctness only. Record the board,
+OS, CPU core selection and commit separately when validating on hardware.
+
+## Select the target in a generator
+
+For a generator that already defines its inputs, computation and buffers,
+pass a typed target as the third argument.
+
+```cpp
+using Target = Halide::Target;
+const Target rv64(Target::Linux, Target::RISCV, 64);
+tiramisu::codegen({&x, &y, &z}, "add.o", rv64);
+```
+
+This writes `add.o` and `add.o.h`. The same overload is available on
+`tiramisu::function`. Use a `Halide::Target` object, since a bare string
+literal can select the historical Boolean CUDA argument. The caller
+controls the full feature set. For instance, use
+`rv64.with_feature(Target::LargeBuffers)` when needed. AOT requires a
+known OS and architecture, a 32- or 64-bit width and a backend compiled
+into Halide. The JIT feature is rejected.
+
+The existing low-level call
+`f.gen_halide_obj("add.o", rv64.os, rv64.arch, rv64.bits)` uses the
+specified triple after statement generation. It retains the legacy
+`LargeBuffers` default. Only x86 triples receive the historical AVX and
+SSE4.1 defaults. Calls without a target continue to use the host.
+`f.get_halide_ir(args, rv64)` exposes intermediate IR for inspection.
+Verify the final architecture and ABI on the object itself.
+
+## Reproduce from a clean Linux checkout
+
+Use a dedicated x86-64 Ubuntu 22.04 environment with AVX and SSE4.1 for
+the host tests. The package list is in `.github/workflows/riscv.yml`.
+The build uses the recorded Halide submodule commit, the committed ISL
+tree and Ubuntu's LLVM and Clang 13.0.1 packages. It does not use
+`install_submodules.sh`, which follows remote branches. It only initializes
+the Halide submodule and writes build products under `build/riscv`.
+
+From the project root, run
+
+```bash
+JOBS=2 bash tests/riscv/build-deps.sh
+prefix="$PWD/build/riscv/prefix"
+cmake -S . -B build/riscv/host -G Ninja \
+  -DWITH_PYTHON_BINDINGS=OFF -DWITH_RISCV_TESTS=ON \
+  -DCMAKE_PREFIX_PATH="$prefix" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
+  -DISL_LIB_DIRECTORY="$prefix/lib"
+cmake --build build/riscv/host --parallel 2 --target riscv_aot_generator
+ctest --test-dir build/riscv/host -L riscv --no-tests=error --verbose
+```
+
+The default `LLVM_CONFIG=llvm-config-13` must report X86 and RISCV in
+`--targets-built`. CI uses the distribution's shared LLVM with all
+backends. For a custom component build with matching Clang, set
+`HALIDE_SHARED_LLVM=OFF` and point `LLVM_CONFIG` at that installation.
+Use a fresh build directory when switching toolchains. The cross compiler
+and emulator default to `riscv64-linux-gnu-g++` and `qemu-riscv64`.
+Override them with `RISCV_CXX` and `QEMU_RISCV64` at test time.
+
+## What the tests check
+
+* Each architecture runs integer vector addition through the high-level
+  and legacy interfaces, plus an unrolled version with a tail.
+* GEMM computes `C = 1.5 A B + 0.5 C` with plain, tiled and interchanged
+  loops. The interchanged RV64 case requests `StrictFloat` to check
+  explicit feature forwarding.
+* 2mm computes `D = 1.5 (A B) C + 0.5 D` with a temporary buffer, both
+  with and without scheduling. Rectangular shapes exercise partial tiles.
+* Small binary fractions allow exact element-wise comparisons. The
+  generator checks loop positions and the harness checks Halide metadata.
+* The tests inspect each ELF file, check LP64D, reject malformed and JIT
+  targets, and generate a host object immediately after a cross object in
+  one process to catch target leakage.
+
+The CTest outputs are under `build/riscv/host/tests/riscv/{host,rv64}`.
+The default project build leaves `WITH_RISCV_TESTS` off. This path does
+not change Python bindings, auto-scheduler execution or GPU compilation.

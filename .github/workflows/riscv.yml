@@ -65,10 +65,37 @@ jobs:
           cmake --build build/riscv/host --parallel "$JOBS" --target riscv_aot_generator
       - name: Check native x86 and emulated RV64 kernels
         run: ctest --test-dir build/riscv/host -L riscv --no-tests=error --verbose
+      - name: Package verified RV64 files with their build information
+        shell: bash
+        run: |
+          out=build/riscv/host/tests/riscv/rv64
+          {
+            echo "Tiramisu $GITHUB_SHA"
+            echo "Halide $(git rev-parse HEAD:3rdParty/Halide)"
+            echo "ISL tree $(git rev-parse HEAD:3rdParty/isl)"
+            echo "LLVM $(llvm-config-13 --version)"
+            riscv64-linux-gnu-g++ --version
+            qemu-riscv64 --version
+            riscv64-linux-gnu-readelf -hA "$out"/*.o "$out/check_aot"
+          } > "$out/build-info.txt"
+          cp tests/riscv/{runner.cpp,sizes.h,README.md} LICENSE "$out/"
+          cd "$out"
+          sha256sum *.o *.o.h check_aot build-info.txt runner.cpp sizes.h LICENSE README.md > SHA256SUMS
+          tar -czf "$GITHUB_WORKSPACE/build/riscv/rv64gc-lp64d.tar.gz" \
+            *.o *.o.h check_aot build-info.txt runner.cpp sizes.h LICENSE README.md SHA256SUMS
+      - name: Verify the archive on a clean path
+        shell: bash
+        run: |
+          archive="$PWD/build/riscv/rv64gc-lp64d.tar.gz"
+          cd "$(mktemp -d)"
+          tar -xzf "$archive"
+          sha256sum -c SHA256SUMS
+          test -x check_aot
+          HL_NUM_THREADS=1 qemu-riscv64 -cpu rv64 ./check_aot
       - name: Save standalone RV64 kernels and correctness executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: rv64gc-lp64d
-          path: build/riscv/host/tests/riscv/rv64/
+          path: build/riscv/rv64gc-lp64d.tar.gz
           if-no-files-found: error
           retention-days: 14

@@ -7,6 +7,10 @@ Tiramisu is a compiler for expressing fast and portable data parallel computatio
 
 The Tiramisu compiler is based on the polyhedral model thus it can express a large set of loop optimizations and data layout transformations.  Currently it targets (1) multicore X86 CPUs, (2) Nvidia GPUs, (3) Xilinx FPGAs (Vivado HLS) and (4) distributed machines (using MPI).  It is designed to enable easy integration of code generators for new architectures.
 
+For CPU cross-compilation from x86-64 Linux to RV64GC Linux, see the
+[RISC-V AOT guide](tests/riscv/README.md). It covers the explicit C++ target,
+isolated build, QEMU checks and standalone board test.
+
 ### Example
 
 The following is an example of a Tiramisu program specified using the C++ API.
