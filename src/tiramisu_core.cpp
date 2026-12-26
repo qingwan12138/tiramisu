@@ -31,6 +31,7 @@ const var computation::root = var("root");
 
 std::string generate_new_variable_name();
 void project_out_static_dimensions(isl_set*& set);
+int dynamic_dimension_into_loop_level(int dim);
 
 tiramisu::expr traverse_expr_and_replace_non_affine_accesses(tiramisu::computation *comp,
                                                              const tiramisu::expr &exp);
@@ -1202,6 +1203,54 @@ tiramisu::computation *computation::store_at(tiramisu::computation &comp,
     DEBUG_INDENT(-4);
 
     return allocation;
+}
+
+bool computation::vectorize(var L, const Halide::Target &target)
+{
+    // Blocks have no schedule or result type of their own.
+    if (!get_schedule() || target.has_unknowns() ||
+        get_data_type() == p_none || get_data_type() == p_async ||
+        (target.arch == Halide::Target::RISCV && !target.has_feature(Halide::Target::RVV)))
+        return false;
+
+    const auto type = halide_type_from_tiramisu_type(get_data_type());
+    if (type.is_bool() || type.is_handle())
+        return false;
+    const int lanes = target.natural_vector_size(type);
+    if (lanes <= 1)
+        return false;
+
+    const int dim = isl_map_find_dim_by_name(get_schedule(), isl_dim_out, L.get_name().c_str());
+    if (dim < loop_level_into_dynamic_dimension(0) || dim % 2 != 0)
+        return false;
+    const int level = dynamic_dimension_into_loop_level(dim);
+    // Inspect the current schedule, including prior transformations. Taking
+    // global min and max is safe only when the loop bounds are independent.
+    isl_set *iter = intersect_set_with_context(isl_set_copy(get_iteration_domain()));
+    isl_set *domain = isl_set_apply(iter, isl_map_copy(get_schedule()));
+    if (isl_set_is_box(domain) != isl_bool_true || isl_set_is_empty(domain) != isl_bool_false) {
+        isl_set_free(domain);
+        return false;
+    }
+    isl_set *first = isl_set_lexmin(isl_set_copy(domain));
+    isl_set *last = isl_set_lexmax(domain);
+    isl_val *lower = isl_set_plain_get_val_if_fixed(first, isl_dim_set, dim);
+    isl_val *upper = isl_set_plain_get_val_if_fixed(last, isl_dim_set, dim);
+    isl_val *distance = isl_val_sub(upper, lower);
+    isl_set_free(first);
+    isl_set_free(last);
+    // Both endpoints are inclusive. An unknown distance is not a proof
+    // that the existing split-and-vectorize transformation is safe.
+    const int comparison = isl_val_is_int(distance) == isl_bool_true
+                               ? isl_val_cmp_si(distance, lanes - 1) : -1;
+    isl_val_free(distance);
+    if (comparison < 0)
+        return false;
+    if (comparison == 0)
+        tag_vector_level(level, lanes);
+    else
+        vectorize(L, lanes);
+    return true;
 }
 
 void tiramisu::computation::vectorize(tiramisu::var L0_var, int v)

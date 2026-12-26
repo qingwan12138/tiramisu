@@ -1,4 +1,5 @@
 #include <tiramisu/tiramisu.h>
+#include <isl/map.h>
 #include <cstdint>
 
 #include "rvv_sizes.h"
@@ -8,18 +9,39 @@ using namespace rvv_test;
 
 namespace {
 
-void vector_add(const std::string &name, const Halide::Target &target) {
-    var i("i", 0, length);
-    input a("a", {i}, p_int32), b("b", {i}, p_int32);
-    computation sum("sum", {i}, a(i) + b(i));
-    sum.vectorize(i, target.natural_vector_size<int32_t>());
+void check_fallbacks(const Halide::Target &target) {
+    auto *f = global::get_implicit_function();
+    var i("i");
+    computation param("[n]->{param[i]: 0<=i<n}", expr(1), true, p_int32, f);
+    computation offset("[n]->{offset[i]: n<=i<n+16}", expr(1), true, p_int32, f);
+    computation triangle("{triangle[j,i]: 0<=i<=j<16}", expr(1), true, p_int32, f);
+    for (auto *c : {&param, &offset, &triangle}) {
+        isl_map *before = isl_map_copy(c->get_schedule());
+        const bool scheduled = c->vectorize(i, target);
+        const auto unchanged = isl_map_is_equal(before, c->get_schedule());
+        isl_map_free(before);
+        if (scheduled || unchanged != isl_bool_true) {
+            ERROR("Expected an unchanged schedule for " << c->get_name(), true);
+        }
+    }
+}
 
-    buffer x("x", {length}, p_int32, a_input);
-    buffer y("y", {length}, p_int32, a_input);
-    buffer z("z", {length}, p_int32, a_output);
+void vector_add(const std::string &name, const Halide::Target &target, int count, int start = 0) {
+    var index("index", 0, count), i("i", start, start + count);
+    input a("a", {index}, p_int32), b("b", {index}, p_int32);
+    computation sum("sum", {i}, a(i - start) + b(i - start));
+
+    const Halide::Target scalar(Halide::Target::Linux, Halide::Target::RISCV, 64);
+    if (sum.vectorize(i, scalar) || sum.vectorize(i, target) != (count >= lanes32)) {
+        ERROR("Unexpected vector schedule for " << name, true);
+    }
+
+    buffer x("x", {count}, p_int32, a_input);
+    buffer y("y", {count}, p_int32, a_input);
+    buffer z("z", {count}, p_int32, a_output);
     a.store_in(&x);
     b.store_in(&y);
-    sum.store_in(&z);
+    sum.store_in(&z, {i - start});
     tiramisu::codegen({&x, &y, &z}, name + ".o", target);
 }
 
@@ -30,7 +52,9 @@ void gemm(const std::string &name, const Halide::Target &target) {
     computation update("update", {i, k, j}, c(i, j) + a(i, k) * b(k, j) * 1.5f);
 
     // Vectorize independent columns, keeping the reduction over k sequential.
-    update.vectorize(j, target.natural_vector_size<float>());
+    if (!update.vectorize(j, target)) {
+        ERROR("Expected a vectorized FP32 update", true);
+    }
     scale.then(update, computation::root);
 
     buffer x("x", {rows, inner}, p_float32, a_input);
@@ -53,9 +77,9 @@ void two_mm(const std::string &name, const Halide::Target &target) {
     computation scale("scale", {i, j}, d(i, j) * 0.5);
     computation second("second", {i, l, j}, d(i, j) + tmp(i, l) * c(l, j));
 
-    const int lanes = target.natural_vector_size<double>();
-    first.vectorize(l, lanes);
-    second.vectorize(j, lanes);
+    if (!first.vectorize(l, target) || !second.vectorize(j, target)) {
+        ERROR("Expected two vectorized FP64 updates", true);
+    }
     zero.then(first, computation::root);
     first.get_last_update().then(scale, computation::root).then(second, computation::root);
 
@@ -88,8 +112,19 @@ int main(int argc, char **argv) {
         target.natural_vector_size<double>() != lanes64) {
         ERROR("Expected 8 i32, 8 f32 and 4 f64 lanes on X100", true);
     }
-    if (name == "rvv_add_i32") {
-        vector_add(name, target);
+    if (name == "rvv_fallbacks") {
+        check_fallbacks(target);
+    } else if (name == "rvv_add_i32") {
+        vector_add(name, target, length);
+    } else if (name.find("rvv_add_i32_") == 0) {
+        for (int n : {1, 7, 8, 9, 16, 17}) {
+            if (name == "rvv_add_i32_" + std::to_string(n)) {
+                // Cover a nonzero lower bound for both a full group and a tail.
+                vector_add(name, target, n, n == 8 || n == 9 ? 3 : 0);
+                return 0;
+            }
+        }
+        return 2;
     } else if (name == "rvv_gemm_f32") {
         gemm(name, target);
     } else if (name == "rvv_2mm_f64") {

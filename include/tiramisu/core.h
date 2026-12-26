@@ -140,8 +140,8 @@ void init();
  void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string obj_filename, const tiramisu::hardware_architecture_t gen_architecture_flag, bool gen_python = false);
 
 /** RV64 Linux with RVV 1.0 and a 256-bit minimum VLEN for SpacemiT K3 X100.
- *  Requires the dedicated X100 Halide build. Use natural_vector_size<T>()
- *  for the width passed to computation::vectorize().
+ *  Requires the dedicated X100 Halide build. Pass the same target to
+ *  computation::vectorize() and codegen().
  */
 Halide::Target spacemit_x100_target();
 
@@ -4914,6 +4914,16 @@ public:
     virtual void vectorize(var L, int v);
     virtual void vectorize(var L, int v, var L_outer, var L_inner);
     // @}
+
+    /**
+     * Schedule an independent loop of one computation at the target's
+     * natural width for its result type. The caller checks dependencies.
+     * Returns true when the schedule was vectorized. Returns false without
+     * changing it for scalar RISC-V, nonnumeric results, or when a fixed
+     * rectangular extent of at least one full vector cannot be established.
+     * Use the same target for CPU code generation.
+     */
+    bool vectorize(var L, const Halide::Target &target);
 
     /**
       * \brief Generate communication code for this computation

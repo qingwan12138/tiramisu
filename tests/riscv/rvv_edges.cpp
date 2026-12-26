@@ -1,0 +1,64 @@
+#include <HalideBuffer.h>
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "rvv_add_i32_1.o.h"
+#include "rvv_add_i32_7.o.h"
+#include "rvv_add_i32_8.o.h"
+#include "rvv_add_i32_9.o.h"
+#include "rvv_add_i32_16.o.h"
+#include "rvv_add_i32_17.o.h"
+
+int main() {
+    struct Test {
+        int length;
+        decltype(&rvv_add_i32_1) kernel;
+    };
+    const Test tests[] = {{1, rvv_add_i32_1}, {7, rvv_add_i32_7}, {8, rvv_add_i32_8},
+                          {9, rvv_add_i32_9}, {16, rvv_add_i32_16}, {17, rvv_add_i32_17}};
+
+    // Guard | input A | guard | input B | guard | output | guard.
+    const size_t page = getpagesize();
+    auto *base = static_cast<char *>(mmap(nullptr, 7 * page, PROT_NONE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (base == MAP_FAILED) {
+        std::perror("mmap");
+        return 1;
+    }
+    for (int p : {1, 3, 5}) {
+        if (mprotect(base + p * page, page, PROT_READ | PROT_WRITE)) {
+            std::perror("mprotect");
+            return 1;
+        }
+    }
+
+    for (const auto &test : tests) {
+        const int n = test.length;
+        for (bool tail : {false, true}) {
+            std::fprintf(stderr, "RVV length %d, guarded %s\n", n, tail ? "end" : "start");
+            auto buffer = [&](int p) {
+                char *start = base + p * page + (tail ? page - n * sizeof(int32_t) : 0);
+                return Halide::Runtime::Buffer<int32_t>(reinterpret_cast<int32_t *>(start), n);
+            };
+            auto a = buffer(1), b = buffer(3), out = buffer(5);
+            for (int i = 0; i < n; ++i) {
+                a(i) = 3 * i + 7 - n;
+                b(i) = i * i - 100 + 2 * n;
+                out(i) = -9999;
+            }
+            if (test.kernel(a.raw_buffer(), b.raw_buffer(), out.raw_buffer()) != 0) return 1;
+            for (int i = 0; i < n; ++i) {
+                const int expected = i * i + 3 * i - 93 + n;
+                if (out(i) != expected) {
+                    std::fprintf(stderr, "Element %d: got %d, expected %d\n", i, out(i), expected);
+                    return 1;
+                }
+            }
+        }
+    }
+    munmap(base, 7 * page);
+    std::puts("PASS: 6 RVV lengths guarded at both ends");
+}

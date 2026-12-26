@@ -99,3 +99,5 @@ for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
         echo "Verified RVV operations in $file"
     done
 done
+
+bash "$src/rvv-edges.sh" "$generator" "$include"
