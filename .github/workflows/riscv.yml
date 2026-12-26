@@ -27,15 +27,22 @@ jobs:
         run: |
           apt-get update -qq
           apt-get install -y --no-install-recommends ca-certificates git build-essential cmake ninja-build \
-            clang-13 libclang-13-dev llvm-13-dev libpng-dev libjpeg-dev libzstd-dev \
+            clang-13 libclang-13-dev llvm-13-dev libpng-dev libjpeg-dev libzstd-dev libffi-dev libtinfo-dev libxml2-dev \
             g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user zstd
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Trust only this mounted checkout inside the job container
+        run: |
+          echo "GIT_CONFIG_COUNT=1" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_KEY_0=safe.directory" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_VALUE_0=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
       - name: Identify pinned dependencies
         id: deps
         run: |
-          echo "key=jammy-$(llvm-config-13 --version)-$(git rev-parse HEAD:3rdParty/Halide)-$(git rev-parse HEAD:3rdParty/isl)-${{ hashFiles('tests/riscv/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+          halide=$(git rev-parse HEAD:3rdParty/Halide)
+          isl=$(git rev-parse HEAD:3rdParty/isl)
+          echo "key=jammy-$(llvm-config-13 --version)-$halide-$isl-${{ hashFiles('tests/riscv/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: cache
         with:
