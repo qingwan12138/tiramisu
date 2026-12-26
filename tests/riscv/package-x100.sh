@@ -18,7 +18,8 @@ archive="$prefix/../x100-rvv1p0-vlen256.tar.gz"
     riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare" "$out/types/check_rvv_types"
 } > "$out/build-info.txt"
 cp tests/riscv/{rvv_runner.cpp,rvv_sizes.h,x100_compare.cpp,x100_cases.h,run-x100.sh,X100.md} \
-    tests/riscv/{report-x100.py,HANDOFF.zh-CN.md,rvv_types.cpp} include/tiramisu/riscv_runtime.h LICENSE "$out/"
+    tests/riscv/{report-x100.py,HANDOFF.zh-CN.md,rvv_types.cpp,x100_example.cpp} \
+    include/tiramisu/riscv_runtime.h LICENSE "$out/"
 cp "$out/types/"{check_rvv_types,types-256.log,types-512.log} "$out/"
 cp "$prefix"/include/{HalideRuntime.h,HalideBuffer.h} "$out/"
 cp "$prefix/share/doc/Halide/LICENSE.txt" "$out/Halide-LICENSE.txt"
@@ -40,10 +41,14 @@ for kernel in rvv_add_i8 rvv_add_u16 rvv_add_i64; do
     widths+=("$kernel.o")
 done
 pairs=()
-for kernel in gemm_{plain,tiled,unrolled}_{scalar,rvv}; do
+for kernel in gemm_{,wide_,tail_}{plain,tiled,unrolled}_{scalar,rvv}; do
     files+=("$kernel".{o,o.h,asm,elf})
     pairs+=("$kernel.o")
 done
+# The minimal dispatch example depends on just the two square GEMM objects.
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
+    x100_example.cpp gemm_plain_scalar.o gemm_plain_rvv.o -pthread -ldl -lm -o x100_example
+files+=(x100_example x100_example.cpp)
 sha256sum "${files[@]}" > SHA256SUMS
 tar -czf "$archive" "${files[@]}" SHA256SUMS
 
@@ -67,4 +72,11 @@ riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
     x100_compare.cpp "${pairs[@]}" -pthread -ldl -lm -o relinked_compare
 qemu-riscv64 -cpu "$cpu" ./relinked_compare
 qemu-riscv64 -cpu rv64,v=false ./relinked_compare
+for bits in 0 128 256 512; do
+    cpu=rv64,v=false
+    if (( bits )); then cpu="rv64,v=true,vext_spec=v1.0,vlen=$bits,elen=64"; fi
+    selected=scalar
+    if (( bits >= 256 )); then selected=rvv; fi
+    qemu-riscv64 -cpu "$cpu" ./x100_example | grep -Fx "PASS: application selected $selected"
+done
 sha256sum "$archive"

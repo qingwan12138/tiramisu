@@ -15,10 +15,11 @@ from typing import NamedTuple
 
 BASE = {"build-info.txt", "report.txt", "check.log", "compare.log"}
 LIMIT = 2 * 1024 * 1024
+SHAPES = (("square", 64, 64, 64), ("wide", 96, 128, 96), ("tail", 36, 67, 52))
 SCHEDULES = ("plain", "tiled", "unrolled")
 ISAS = ("scalar", "rvv")
 ROUNDS, CALLS = 24, 16
-HEADER = ("kind,schedule,isa,round,position,calls,elapsed_ns,ns_per_call,"
+HEADER = ("shape,m,n,k,kind,schedule,isa,round,position,calls,elapsed_ns,ns_per_call,"
           "median_ns,mad_ns,cpu,vlen_bits")
 
 
@@ -75,14 +76,15 @@ def summarize(values):
     return center, median(abs(t - center) for t in values)
 
 
-def statistics(text, cpu):
-    rows = csv.reader(io.StringIO(text), strict=True)
-    require(next(rows, []) == HEADER.split(","), "invalid samples.csv header")
+def read_shape(rows, cpu, dimensions, batches):
+    prefix = list(map(str, dimensions))
+    shape = prefix[0]
     samples = {(s, isa): [] for s in SCHEDULES for isa in ISAS}
-    batches = []
     for r, p, schedule, isa in order():
         row = next(rows, [])
-        label = f"invalid sample at round {r}, position {p}"
+        label = f"invalid {shape} sample at round {r}, position {p}"
+        require(row[:4] == prefix, label)
+        row = row[4:]
         require(len(row) == 12 and
                 row[:6] == ["sample", schedule, isa, str(r), str(p), str(CALLS)] and
                 row[8:] == ["", "", cpu, "256"], label)
@@ -97,15 +99,24 @@ def statistics(text, cpu):
         center, mad = summarize(times)
         expected = ["summary", schedule, isa] + [""] * 5 + [
             f"{center:.6f}", f"{mad:.6f}", cpu, "256"]
-        require(next(rows, []) == expected, f"invalid summary for {schedule}/{isa}")
+        require(next(rows, []) == prefix + expected, f"invalid summary for {shape}/{schedule}/{isa}")
         result[schedule, isa] = center, mad
-    require(next(rows, None) is None, "extra samples.csv rows")
 
     # Pair the two batches from the same round before computing a median.
     stats = {}
     for s in SCHEDULES:
         ratios = [a / b for a, b in zip(samples[s, "scalar"], samples[s, "rvv"])]
-        stats[s] = result[s, "scalar"], result[s, "rvv"], summarize(ratios)
+        stats[shape, s] = result[s, "scalar"], result[s, "rvv"], summarize(ratios)
+    return stats
+
+
+def statistics(text, cpu):
+    rows = csv.reader(io.StringIO(text), strict=True)
+    require(next(rows, []) == HEADER.split(","), "invalid samples.csv header")
+    batches, stats = [], {}
+    for dimensions in SHAPES:
+        stats.update(read_shape(rows, cpu, dimensions, batches))
+    require(next(rows, None) is None, "extra samples.csv rows")
     return tuple(batches), stats
 
 
@@ -135,7 +146,7 @@ def verify(source, expected_commit=None, expected_manifest=None):
     require(("samples.csv" in files) == (mode == "benchmark"), "mode and samples.csv disagree")
     expected = {
         "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels", "PASS: 3 RVV integer widths"],
-        "compare.log": ["VLEN=256", "PASS: 6 GEMM variants"],
+        "compare.log": ["VLEN=256", "PASS: 18 GEMM variants"],
     }
     for name, success in expected.items():
         status = [line for line in files[name].splitlines()
@@ -159,15 +170,18 @@ def combine(runs):
         require(run.batches not in seen, f"run {i}: duplicate samples")
         seen.add(run.batches)
     # Each run contributes one median per metric, regardless of its variability.
-    return {s: [summarize([run.stats[s][i][0] for run in runs]) for i in range(3)]
-            for s in SCHEDULES}
+    return {key: [summarize([run.stats[key][i][0] for run in runs]) for i in range(3)]
+            for key in runs[0].stats}
 
 
 def table(stats):
-    print("Schedule       Scalar         MAD         RVV         MAD    Speedup      MAD")
-    for name, ((scalar, smad), (rvv, rmad), (ratio, spread)) in stats.items():
-        print(f"{name:10} {scalar:10.3f} {smad:11.3f} {rvv:11.3f} {rmad:11.3f}"
-              f" {ratio:9.3f}x {spread:7.3f}x")
+    print("Shape   MxNxK      Schedule       Scalar         MAD         RVV         MAD    Speedup      MAD")
+    for shape, m, n, k in SHAPES:
+        dims = f"{m}x{n}x{k}"
+        for schedule in SCHEDULES:
+            (scalar, smad), (rvv, rmad), (ratio, spread) = stats[shape, schedule]
+            print(f"{shape:7} {dims:10} {schedule:10} {scalar:10.3f} {smad:11.3f}"
+                  f" {rvv:11.3f} {rmad:11.3f} {ratio:9.3f}x {spread:7.3f}x")
 
 
 def report(paths, runs, combined, matched):
@@ -207,7 +221,7 @@ def self_test():
         "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n"
                        f"MANIFEST_SHA256={digest}\n"),
         "check.log": "VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n",
-        "compare.log": "VLEN=256\nPASS: 6 GEMM variants\n",
+        "compare.log": "VLEN=256\nPASS: 18 GEMM variants\n",
     }
 
     def pack(**overrides):
@@ -237,24 +251,40 @@ def self_test():
     reject("check.log", files["check.log"].replace("256", "128"))
     reject("check.log", files["check.log"].replace("Integer VLEN=256", "Integer VLEN=512"))
     reject("check.log", "VLEN=256\nPASS: 3 RVV kernels\n")
+    reject("compare.log", "VLEN=256\nPASS: 6 GEMM variants\n")
+    reject("compare.log", "VLEN=256\n" + files["compare.log"])
     reject("samples.csv", "")
     files["report.txt"] = files["report.txt"].replace("verify", "benchmark")
     check.assertRaises(ValueError, verify, pack())
 
-    # At scale 1 the paired median is 2, whereas the ratio of medians is 2.5.
+    # Distinct scalar times per shape and RVV times per schedule catch mixed groups.
     def fixture(scale):
         lines = [HEADER]
-        for r, p, s, isa in order():
-            ns = (2, 10, 20)[r % 3] * scale if isa == "scalar" else (1, 8, 4)[r % 3]
-            lines.append(f"sample,{s},{isa},{r},{p},16,{16 * ns},{ns:.6f},,,5,256")
-        for s in SCHEDULES:
-            lines.append(f"summary,{s},scalar,,,,,,{10 * scale:.6f},{8 * scale:.6f},5,256")
-            lines.append(f"summary,{s},rvv,,,,,,4.000000,3.000000,5,256")
+        for index, dimensions in enumerate(SHAPES, 1):
+            prefix = ",".join(map(str, dimensions))
+            factor = index * scale
+            for r, p, s, isa in order():
+                ns = ((2, 10, 20)[r % 3] * factor if isa == "scalar" else
+                      (1, 8, 4)[r % 3] * (SCHEDULES.index(s) + 1))
+                lines.append(f"{prefix},sample,{s},{isa},{r},{p},16,{16 * ns},{ns:.6f},,,5,256")
+            for i, s in enumerate(SCHEDULES, 1):
+                lines.append(f"{prefix},summary,{s},scalar,,,,,,{10 * factor:.6f},{8 * factor:.6f},5,256")
+                lines.append(f"{prefix},summary,{s},rvv,,,,,,{4 * i:.6f},{3 * i:.6f},5,256")
         return "\n".join(lines) + "\n"
 
     samples = files["samples.csv"] = fixture(1)
     run = verify(pack())
-    check.assertEqual(run.stats["plain"], ((10, 8), (4, 3), (2, 0.75)))
+    check.assertEqual(len(run.batches), 432)
+    check.assertEqual(run.batches[::144], (160, 320, 480))
+    check.assertEqual(len(run.stats), 9)
+    # For square/plain the paired median is 2, whereas the ratio of medians is 2.5.
+    check.assertEqual(run.stats["square", "plain"], ((10, 8), (4, 3), (2, 0.75)))
+    check.assertEqual(run.stats["tail", "tiled"], ((30, 24), (8, 6), (3, 1.125)))
+    lines = samples.splitlines(keepends=True)
+    reject("samples.csv", "".join(lines[:1] + lines[151:301] + lines[1:151] + lines[301:]))
+    reject("samples.csv", "".join(lines[:301]))
+    reject("samples.csv", samples.replace("wide,96,128,96,", "wide,96,128,95,", 1))
+    reject("samples.csv", samples.replace("tail,36,67,52,summary", "tail,36,64,52,summary", 1))
     reject("samples.csv", samples.replace(",5,256", ",4,256", 1))
     reject("samples.csv", samples.replace(",16,", ",15,", 1))
     reject("samples.csv", samples.replace("sample,plain,rvv", "sample,plain,scalar", 1))
@@ -268,7 +298,10 @@ def self_test():
     second = verify(pack())
     third = verify(pack(**{"samples.csv": fixture(5)}))
     merged = combine([run, second, third])
-    check.assertEqual(merged["tiled"], [(20, 10), (4, 0), (4, 2)])
+    check.assertEqual(merged["square", "plain"], [(20, 10), (4, 0), (4, 2)])
+    check.assertEqual(merged["wide", "tiled"], [(40, 20), (8, 0), (4, 2)])
+    check.assertEqual(merged["tail", "unrolled"], [(60, 30), (12, 0), (4, 2)])
+    check.assertEqual(merged["tail", "plain"], [(60, 30), (4, 0), (12, 6)])
     for key in ("COMMIT", "MANIFEST_SHA256", "CPU", "KERNEL", "GOVERNOR"):
         other = second._replace(metadata={**second.metadata, key: "different"})
         check.assertRaisesRegex(ValueError, key, combine, [run, other])

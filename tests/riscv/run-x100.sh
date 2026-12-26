@@ -154,7 +154,7 @@ else
 fi
 grep -Fxq 'VLEN=256' "$result/compare.log" ||
     fail "GEMM did not confirm VLEN=256. Inspect $result/compare.log." 77
-grep -Fxq 'PASS: 6 GEMM variants' "$result/compare.log" ||
+grep -Fxq 'PASS: 18 GEMM variants' "$result/compare.log" ||
     fail "Missing GEMM success marker. Inspect $result/compare.log."
 
 (cd "$result" && sha256sum "${files[@]}" > SHA256SUMS)

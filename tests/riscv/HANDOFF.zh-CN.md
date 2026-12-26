@@ -78,20 +78,29 @@ bash k3.sh
 
 ## 判断是否通过
 
-验收需要退出码 0、完整结果包和以下标记。三类检查分别覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法、三组 FP32 GEMM 的标量与 RVV 对照。
+验收需要退出码 0、完整结果包和以下标记。三类检查分别覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法，以及 3 种尺寸 × 3 种调度 × 2 种指令集的 FP32 GEMM 对照。
 
 ```text
 VLEN=256
 PASS: 3 RVV kernels
 Integer VLEN=256
 PASS: 3 RVV integer widths
-PASS: 6 GEMM variants
+PASS: 18 GEMM variants
 ```
 
 - 退出 77 表示不满足核心或向量条件。检查 Linux 设备树、CPU 在线状态、继承的 CPU 允许列表、Linux V 状态与 VLEN。不要绕过保护来宣称真机通过。
 - 退出 127 表示缺少工具，退出 2 表示用法错误。遇到其他错误请保留终端输出和日志，检查包摘要、执行权限和首个报错。SSH 登录失败时可改用离线方案。
 - 只需排查普通 RV64 主机时，可在已经验证的内层工作目录运行 `HL_NUM_THREADS=1 ./x100_compare`。无可用 V 或 VLEN 小于 256 时仅运行标量版本，不能用于确认核心型号。
 - QEMU、模拟的 CPU 列表和合成 CSV 都只用于功能检查。它们没有提供任何 K3 实测性能数据。
+
+## 在自己的程序里使用标量回退
+
+内层目录的 `x100_example.cpp` 可以独立重链。它调用 `tiramisu::runtime::select_x100_kernel(gemm_plain_scalar, gemm_plain_rvv)`，每次选择时读取当前线程可用的向量能力。两份内核需要相同的函数签名、语义和数据布局。将调用程序和公共运行库编译为 RV64GC，在已绑定的同一线程上选择并调用。该接口检查指令能力，X100 型号由板端启动脚本另行确认。
+
+```bash
+riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
+  x100_example.cpp gemm_plain_scalar.o gemm_plain_rvv.o -pthread -ldl -lm -o my_example
+```
 
 ## 在空闲板子上测量
 
@@ -105,7 +114,15 @@ python3 k3.py --ssh k3-x100 --benchmark --cpu CPU_NUMBER --repeat 3
 bash k3.sh --benchmark CPU_NUMBER
 ```
 
-程序在同一颗核心上对比 64×64×64 FP32 GEMM，输出每次从零初始化。三种调度分别是连续列访问、4×4 行与归约维分块、同样分块再显式展开内层归约。LLVM 也可能自动展开。每版先校验两次，再各预热 3 次。24 轮内标量与 RVV 交替先后，每批 16 次调用，测量结束后写入 `samples.csv`。
+程序在同一颗核心上对比 3 种 FP32 GEMM，输出每次从零初始化。矩阵 A 为 M×K，B 为 K×N。
+
+| 用例 | M | N | K | 检查重点 |
+| --- | --- | --- | --- | --- |
+| square | 64 | 64 | 64 | 方阵基线 |
+| wide | 96 | 128 | 96 | 更宽的输出与较大工作集 |
+| tail | 36 | 67 | 52 | 每行末尾 3 个元素 |
+
+三种调度分别是连续列访问、4×4 行与归约维分块、同样分块再显式展开内层归约。LLVM 也可能自动展开。每版先校验两次，再各预热 3 次。24 轮内标量与 RVV 交替先后，每批 16 次调用，全部尺寸测量完成后把 432 个原始批次和 18 条汇总写入 `samples.csv`。
 
 主机命令中的 `--repeat 3` 会在同一颗指定核心上依次独立运行 3 次，每次重新校验，分别取回并自动联合分析。离线命令每次运行一次。保留每个结果包。在电脑上联合分析同一构建和运行条件的多次结果。
 

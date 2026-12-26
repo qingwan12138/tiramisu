@@ -113,10 +113,22 @@ void two_mm(const std::string &name, const Halide::Target &target) {
 bool comparison_gemm(const std::string &name, const Halide::Target &x100) {
     const auto split = name.rfind('_');
     if (split == std::string::npos) return false;
-    const auto schedule = name.substr(0, split);
+    const auto divider = name.rfind('_', split - 1);
+    if (divider == std::string::npos || divider >= split) return false;
+    const auto prefix = name.substr(0, divider);
+    const auto schedule = name.substr(divider + 1, split - divider - 1);
     const auto isa = name.substr(split + 1);
-    if (schedule != "gemm_plain" && schedule != "gemm_tiled" && schedule != "gemm_unrolled")
+    if (schedule != "plain" && schedule != "tiled" && schedule != "unrolled")
         return false;
+    // Keep the original symbol names for the square application example.
+    const x100_test::Shape *selected = nullptr;
+    for (const auto &s : x100_test::shapes) {
+        std::string stem = "gemm";
+        if (std::string(s.name) != "square") stem += "_" + std::string(s.name);
+        if (stem == prefix) selected = &s;
+    }
+    if (!selected) return false;
+    const auto &shape = *selected;
     if (isa != "scalar" && isa != "rvv") return false;
     const bool rvv = isa == "rvv";
     // Supply the weak Halide runtime only once, from an RV64GC object.
@@ -124,25 +136,24 @@ bool comparison_gemm(const std::string &name, const Halide::Target &x100) {
     auto target = rvv ? x100 : Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64);
     if (name != "gemm_plain_scalar")
         target.set_feature(Halide::Target::NoRuntime);
-    namespace shape = x100_test;
-    var i("i", 0, shape::rows), j("j", 0, shape::cols), k("k", 0, shape::inner);
+    var i("i", 0, shape.rows), j("j", 0, shape.cols), k("k", 0, shape.inner);
     input a("a", {i, k}, p_float32), b("b", {k, j}, p_float32);
     computation zero("zero", {i, j}, 0.0f);
     computation update("update", {i, j, k}, zero(i, j) + a(i, k) * b(k, j));
     update.interchange(j, k);
     var io("io"), ko("ko"), ii("ii"), ki("ki");
-    if (schedule != "gemm_plain")
-        update.tile(i, k, shape::tile_rows, shape::tile_depth, io, ko, ii, ki);
+    if (schedule != "plain")
+        update.tile(i, k, x100_test::tile_rows, x100_test::tile_depth, io, ko, ii, ki);
     if (update.vectorize(j, target) != rvv) {
         ERROR("Unexpected vectorization decision for " << name, true);
     }
-    if (schedule == "gemm_unrolled")
+    if (schedule == "unrolled")
         update.tag_unroll_level(ki);
     zero.then(update, computation::root);
 
-    buffer x("x", {shape::rows, shape::inner}, p_float32, a_input);
-    buffer y("y", {shape::inner, shape::cols}, p_float32, a_input);
-    buffer z("z", {shape::rows, shape::cols}, p_float32, a_output);
+    buffer x("x", {shape.rows, shape.inner}, p_float32, a_input);
+    buffer y("y", {shape.inner, shape.cols}, p_float32, a_input);
+    buffer z("z", {shape.rows, shape.cols}, p_float32, a_output);
     a.store_in(&x);
     b.store_in(&y);
     zero.store_in(&z);

@@ -1,6 +1,8 @@
 #ifndef TIRAMISU_RISCV_RUNTIME_H
 #define TIRAMISU_RISCV_RUNTIME_H
 
+#include <type_traits>
+
 #if defined(__linux__) && defined(__riscv) && __riscv_xlen == 64
 #include <cerrno>
 #include <sys/auxv.h>
@@ -45,6 +47,21 @@ inline unsigned rvv_bits() {
 #else
     return 0;
 #endif
+}
+
+// Select between two non-null function pointers with the same ABI, buffer
+// layouts and semantics. Compile the dispatcher, scalar kernel and
+// Halide runtime for RV64GC/LP64D. The RVV kernel may use RVV 1.0 and Zvl256b.
+// This checks the calling thread's capabilities on every selection, without
+// identifying the CPU model. Call the result on that thread while it stays
+// on compatible CPUs. Pin it first on heterogeneous systems.
+// Other hosts select scalar, which must be native to that host. An x86
+// process cannot run either of the packaged RISC-V objects.
+template<typename Kernel>
+inline Kernel select_x100_kernel(Kernel scalar, Kernel rvv) {
+    static_assert(std::is_function<typename std::remove_pointer<Kernel>::type>::value,
+                  "Pass two function pointers of the same type");
+    return rvv_bits() >= 256 ? rvv : scalar;
 }
 
 }  // namespace runtime
