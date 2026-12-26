@@ -22,7 +22,8 @@ The tile specifies rows and groups of target-width vectors. The order is
 row tile, column tile, sequential reduction, row, group and lane.
 Independent row and group unrolling can each be disabled. A separate
 region covers residual rows, complete vector groups and sub-vector columns.
-Residual columns use their exact static width, with a scalar singleton.
+Residual columns use a complete half-width group when available and
+an independent scalar remainder. No load is padded past a row boundary.
 An entire short row falls back to the original schedule. The reduction
 can have a nonzero origin. Neither the symbol nor the problem size selects
 an optimization. Inspect the IR and the function's assembly for reuse,

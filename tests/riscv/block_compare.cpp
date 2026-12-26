@@ -123,6 +123,9 @@ struct Case {
             bounds[i*s.n + j] = fractional ? gamma * magnitude : 0;
         }
         for (int v = 0; v < variants; ++v) {
+#ifdef BLOCK_VERIFY_ONLY
+            std::fprintf(stderr, "Checking block_%s_%s fractional=%d\n", s.name, names[v], fractional);
+#endif
             c.fill(std::numeric_limits<float>::quiet_NaN());
             for (int pass = 1; pass <= 2; ++pass) {
                 run(v);

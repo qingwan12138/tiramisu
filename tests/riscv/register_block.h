@@ -74,7 +74,7 @@ bool register_block(stages &keep, const std::string &prefix, computation &seed,
         // Only a separately constructed, exact, contiguous residual domain
         // can use this narrower tag. Never round it up or overlap the last
         // full group: these stores update an existing reduction.
-        if (width > 1 && width < lanes)
+        if (width > 1 && width * 2 == lanes)
             stage.tag_vector_level(axes.back(), width);
         if (height > 1 && tile.unroll_rows) stage.tag_unroll_level(row_level);
         if (groups > 1 && tile.unroll_groups) stage.tag_unroll_level(group_level);
@@ -87,8 +87,15 @@ bool register_block(stages &keep, const std::string &prefix, computation &seed,
         region(start, blocks, height, 0, cols / width, tile.groups, lanes);
         const int extra = (cols % width) / lanes;
         if (extra) region(start, blocks, height, cols - cols % width, 1, extra, lanes);
-        if (cols % lanes)
-            region(start, blocks, height, cols - cols % lanes, 1, 1, cols % lanes);
+        // Avoid non-power-of-two fixed vectors: widening a seven-lane load
+        // can cross the final guard page. Use one exact half group and
+        // leave the remaining cells to the ordinary scalar loop.
+        int left = cols % lanes;
+        if (lanes >= 4 && left >= lanes / 2) {
+            region(start, blocks, height, cols - left, 1, 1, lanes / 2);
+            left -= lanes / 2;
+        }
+        if (left) region(start, blocks, height, cols - left, 1, 1, left);
     };
     strip(0, rows / tile.rows, tile.rows);
     if (rows % tile.rows) strip(rows - rows % tile.rows, 1, rows % tile.rows);
