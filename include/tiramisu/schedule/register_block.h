@@ -207,6 +207,50 @@ struct graph_reader {
         return true;
     }
 
+    static const char *changed_schedule(computation &seed) {
+        auto *f = seed.get_function();
+        for (auto *c : f->get_computations())
+            if (c != &seed && c->should_schedule_this_computation()) return "other-writer";
+        const auto &name = seed.get_name();
+        for (int d = 0; d < seed.get_loop_levels_number(); ++d) {
+            if (f->should_vectorize(name, d) || f->should_parallelize(name, d) ||
+                f->should_unroll(name, d) || f->should_distribute(name, d) ||
+                f->should_map_to_gpu_block(name, d) || f->should_map_to_gpu_thread(name, d))
+                return "existing-schedule-tag";
+        }
+        auto *identity = seed.gen_identity_schedule_for_iteration_domain();
+        const bool original = isl_map_is_equal(seed.get_schedule(), identity) == isl_bool_true;
+        isl_map_free(identity);
+        return original ? nullptr : "transformed-seed";
+    }
+
+    // Low-level symbolic builder. Its caller proves the access functions
+    // and runtime dimensions. Reject graph state that would change ordering.
+    static bool dynamic_seed(computation &seed, const buffer &out) {
+        auto *f = global::get_implicit_function();
+        if (!f || f != seed.get_function() || !seed.get_schedule() ||
+            !seed.should_schedule_this_computation() || seed.is_inline_computation() ||
+            seed.has_multiple_definitions() || seed.get_predicate().is_defined() ||
+            !ordinary(seed) || binding(seed) != &out || f->use_low_level_scheduling_commands ||
+            !global::is_auto_data_mapping_set() || global::get_loop_iterator_data_type() != p_int32 ||
+            f->starting_computations.size() != 1 || !f->starting_computations.count(&seed))
+            return false;
+        for (const auto &edge : f->sched_graph)
+            if (!edge.second.empty()) return false;
+        for (const auto &edge : f->sched_graph_reversed)
+            if (!edge.second.empty()) return false;
+        return seed.get_loop_levels_number() == 2 && !changed_schedule(seed);
+    }
+
+    static bool free_symbol(const std::string &name) {
+        auto *f = global::get_implicit_function();
+        if (!f || var::declared_vars.count(name) || !f->get_computation_by_name(name).empty() ||
+            f->get_buffers().count(name)) return false;
+        for (const auto &inv : f->invariants)
+            if (inv.get_name() == name) return false;
+        return true;
+    }
+
     static const buffer *binding(const computation &c) {
         auto *access = c.get_access_relation();
         if (!access || !isl_map_get_tuple_name(access, isl_dim_out)) return nullptr;
@@ -243,19 +287,7 @@ struct graph_reader {
         if (s.rows != rows || s.cols != cols) return "output-shape";
         if (!dense_box(seed, seed.get_access_relation(), rows, cols, s.row_min, s.col_min))
             return "non-dense-output-domain-or-map";
-        for (auto *c : f->get_computations())
-            if (c != &seed && c->should_schedule_this_computation()) return "other-writer";
-        const auto &name = seed.get_name();
-        for (int d = 0; d < seed.get_loop_levels_number(); ++d) {
-            if (f->should_vectorize(name, d) || f->should_parallelize(name, d) ||
-                f->should_unroll(name, d) || f->should_distribute(name, d) ||
-                f->should_map_to_gpu_block(name, d) || f->should_map_to_gpu_thread(name, d))
-                return "existing-schedule-tag";
-        }
-        auto *identity = seed.gen_identity_schedule_for_iteration_domain();
-        const bool original = isl_map_is_equal(seed.get_schedule(), identity) == isl_bool_true;
-        isl_map_free(identity);
-        if (!original) return "transformed-seed";
+        if (auto reason = changed_schedule(seed)) return reason;
         for (int d = 0; d < 2; ++d) {
             auto *axis = isl_set_get_dim_name(seed.get_iteration_domain(), isl_dim_set, d);
             if (!axis) return "unnamed-seed-axis";
