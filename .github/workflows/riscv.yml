@@ -26,7 +26,7 @@ jobs:
       - name: Install host and cross tools
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends ca-certificates git build-essential cmake ninja-build \
+          apt-get install -y --no-install-recommends ca-certificates git file build-essential cmake ninja-build \
             clang-13 libclang-13-dev llvm-13-dev libpng-dev libjpeg-dev libzstd-dev libffi-dev libtinfo-dev libxml2-dev \
             g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user zstd
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -59,7 +59,16 @@ jobs:
       - name: Build the x86 host compiler
         run: |
           prefix="$PWD/build/riscv/prefix"
-          cmake -S . -B build/riscv/host -G Ninja -DWITH_PYTHON_BINDINGS=OFF \
-            -DHalide_DIR="$prefix/lib/cmake/Halide" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
+          cmake -S . -B build/riscv/host -G Ninja -DWITH_PYTHON_BINDINGS=OFF -DWITH_RISCV_TESTS=ON \
+            -DCMAKE_PREFIX_PATH="$prefix" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
             -DISL_LIB_DIRECTORY="$prefix/lib"
-          cmake --build build/riscv/host --parallel "$JOBS" --target tiramisu
+          cmake --build build/riscv/host --parallel "$JOBS" --target riscv_aot_generator
+      - name: Check native x86 and emulated RV64 kernels
+        run: ctest --test-dir build/riscv/host -L riscv --no-tests=error --verbose
+      - name: Save standalone RV64 kernels and correctness executable
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rv64gc-lp64d
+          path: build/riscv/host/tests/riscv/rv64/
+          if-no-files-found: error
+          retention-days: 14

@@ -111,6 +111,11 @@ find_package(Threads REQUIRED)
 
 add_subdirectory(src)
 
+option(WITH_RISCV_TESTS "Test x86 and RV64 Linux AOT generation with QEMU" OFF)
+if (WITH_RISCV_TESTS)
+  add_subdirectory(tests/riscv)
+endif()
+
 if (WITH_PYTHON_BINDINGS)
   message(STATUS "Building Python bindings enabled")
   add_subdirectory(python_bindings)
