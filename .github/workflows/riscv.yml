@@ -1,0 +1,58 @@
+name: RISC-V AOT
+on:
+  push:
+    branches: [riscv]
+    paths:
+      - '.github/workflows/riscv.yml'
+      - '3rdParty/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/riscv/**'
+      - 'CMakeLists.txt'
+      - 'configure.cmake'
+
+permissions:
+  contents: read
+
+jobs:
+  rv64:
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      JOBS: 3
+    steps:
+      - name: Install host and cross tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git build-essential cmake ninja-build \
+            clang-13 libclang-13-dev llvm-13-dev libpng-dev libjpeg-dev libzstd-dev \
+            g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user zstd
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Identify pinned dependencies
+        id: deps
+        run: |
+          echo "key=jammy-$(llvm-config-13 --version)-$(git rev-parse HEAD:3rdParty/Halide)-$(git rev-parse HEAD:3rdParty/isl)-${{ hashFiles('tests/riscv/build-deps.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: cache
+        with:
+          path: build/riscv/prefix
+          key: ${{ steps.deps.outputs.key }}
+      - name: Build Halide and ISL
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash tests/riscv/build-deps.sh
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: build/riscv/prefix
+          key: ${{ steps.deps.outputs.key }}
+      - name: Build the x86 host compiler
+        run: |
+          prefix="$PWD/build/riscv/prefix"
+          cmake -S . -B build/riscv/host -G Ninja -DWITH_PYTHON_BINDINGS=OFF \
+            -DHalide_DIR="$prefix/lib/cmake/Halide" -DISL_INCLUDE_DIRECTORY="$prefix/include" \
+            -DISL_LIB_DIRECTORY="$prefix/lib"
+          cmake --build build/riscv/host --parallel "$JOBS" --target tiramisu
