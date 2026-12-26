@@ -89,6 +89,21 @@ jobs:
           path: build/rvv-x100/ready/
           if-no-files-found: error
           retention-days: 14
+      - name: Verify the microkernels and generated register blocks without timing
+        if: matrix.profile == 'x100'
+        shell: bash
+        run: |
+          # Only the hand-written RVV intrinsic source requires a newer compiler.
+          apt-get install -y --no-install-recommends clang-18
+          bash tests/riscv/block-aot.sh
+      - name: Save the independent register-block AOT kit
+        if: matrix.profile == 'x100'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: x100-block-aot
+          path: build/rvv-x100/block-ready/
+          if-no-files-found: error
+          retention-days: 14
       - name: Save standalone RV64 kernels and correctness executable
         if: matrix.profile == 'scalar'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

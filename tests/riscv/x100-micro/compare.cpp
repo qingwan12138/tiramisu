@@ -33,6 +33,7 @@ static_assert(std::size(shapes) == 3 &&
               shapes[2].rows == 36 && shapes[2].cols == 67 && shapes[2].inner == 52,
               "Unexpected X100 GEMM shapes or order");
 
+#ifndef MICRO_VERIFY_ONLY
 static int pinned_cpu() {
     cpu_set_t cpus;
     if (sched_getaffinity(0, sizeof(cpus), &cpus) || CPU_COUNT(&cpus) != 1)
@@ -49,6 +50,8 @@ static bool eligible(int cpu) {
         if (value == "spacemit,x100") return tiramisu::runtime::rvv_bits() == 256;
     return false;
 }
+
+#endif
 
 // Pin a complete matrix to one edge of a writable mapping. The opposite
 // edge is tested in a second invocation. Use read-only A and B during tests.
@@ -129,6 +132,11 @@ struct Case {
 };
 
 int main(int argc, char** argv) {
+#ifdef MICRO_VERIFY_ONLY
+    // Separate QEMU entry point. No timing code or board claims.
+    if (argc != 1) return 2;
+    if (tiramisu::runtime::rvv_bits() < 256) return 77;
+#else
     const bool timing = argc==2 && !std::strcmp(argv[1],"--measure");
     if (argc>1 && !timing) return 2;
     const int cpu = pinned_cpu();
@@ -136,6 +144,7 @@ int main(int argc, char** argv) {
         std::fputs("Pin to a single eligible X100 with VLEN=256.\n", stderr);
         return 77;
     }
+#endif
     require(x100_local::select(36,66,52)==nullptr, "unsupported shape");
     for (int s=0;s<3;++s) {
         const auto &t=shapes[s];
@@ -148,6 +157,9 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr,"PASS %s scalar+rvv AOT and 3 prototypes, exact+fractional, both guards, 2 passes\n", t.name);
     }
+#ifdef MICRO_VERIFY_ONLY
+    return 0;
+#else
     if (!timing) return eligible(cpu) ? 0 : 77;
     long long elapsed[3][rounds][4]{};
     int order[rounds][4]{};
@@ -174,4 +186,5 @@ int main(int argc, char** argv) {
         std::printf("%s,%d,%d,%s,%d,%lld,%d,256\n",shapes[s].name,r+1,p+1,
                     names[order[r][p]],calls,elapsed[s][r][p],cpu);
     return std::fflush(stdout) || std::ferror(stdout) ? 1 : 0;
+#endif
 }
