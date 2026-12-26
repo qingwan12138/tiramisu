@@ -132,10 +132,20 @@ void check_matrix(int seed, bool fractional = false) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    const bool probe = argc == 2 && std::strcmp(argv[1], "--probe") == 0;
+    if (argc != 1 && !probe) {
+        std::fputs("Usage: check_rvv [--probe]\n", stderr);
+        return 2;
+    }
     // Run this guard in an RV64GC translation unit, before entering any RVV object.
     const unsigned bits = tiramisu::runtime::rvv_bits();
     std::printf("VLEN=%u\n", bits);
+    if (probe) {
+        if (bits == 256) return 0;
+        std::fprintf(stderr, "SKIP: X100 probe requires VLEN=256, got VLEN=%u\n", bits);
+        return 77;
+    }
     if (bits < 256) {
         std::fputs("SKIP: the X100 target requires usable V with VLEN >= 256\n", stderr);
         return 77;

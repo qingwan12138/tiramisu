@@ -2202,9 +2202,19 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         DEBUG(3, tiramisu::str_dump("Vector length = ");
                                 tiramisu::str_dump(std::to_string(vector_length)));
 
-                        // Currently we assume that when vectorization is used,
-                        // then the original loop extent is > vector_length.
-                        cond_upper_bound_halide_format = simplify(init_expr + Halide::Expr(vector_length)); // fix: same as unroll, correct extent for non-zero-min loops
+                        // A later interchange can leave a depth-based tag on a different
+                        // loop. Never truncate or extend a known extent to fit the tag.
+                        // Preserve the existing treatment of symbolic bounds.
+                        const auto extent = simplify(cond_upper_bound_halide_format - init_expr);
+                        const auto *signed_extent = extent.as<Halide::Internal::IntImm>();
+                        const auto *unsigned_extent = extent.as<Halide::Internal::UIntImm>();
+                        if ((signed_extent && signed_extent->value != vector_length) ||
+                            (unsigned_extent && unsigned_extent->value != static_cast<uint64_t>(vector_length))) {
+                            ERROR("Vector width " << vector_length << " does not match loop extent " << extent
+                                  << " for " << tagged_stmts[tt].first << " at level " << level
+                                  << ". Apply interchange and tiling before vectorize().", true);
+                        }
+                        cond_upper_bound_halide_format = simplify(init_expr + Halide::Expr(vector_length));
                         fortype = Halide::Internal::ForType::Vectorized;
                         DEBUG(3, tiramisu::str_dump("Loop vectorized"));
 

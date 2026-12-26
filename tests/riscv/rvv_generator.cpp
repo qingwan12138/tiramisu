@@ -22,15 +22,37 @@ void check_fallbacks(const Halide::Target &target) {
     inlined.set_inline(true);
     computation tagged("{tagged[i,j]: 0<=i<16 and 0<=j<4}", expr(1), true, p_int32, f);
     tagged.tag_vector_level(1, 4);
-    for (auto *c : {&param, &offset, &triangle, &singleton, &skipped, &inlined, &tagged}) {
+    // Splitting off i=8 must never discard the condition that excludes it.
+    computation guarded("{guarded[i]: 0<=i<9}", expr(1), true, p_int32, f);
+    guarded.add_predicate(i < expr(8));
+    // A name-only tag on the second definition would vectorize the first one.
+    computation multi("{multi[i]: 0<=i<16}", expr(1), true, p_int32, f);
+    multi.add_definitions("{multi[i]: 16<=i<24}", expr(2), true, p_int32, f);
+    for (auto *c : {&param, &offset, &triangle, &singleton, &skipped, &inlined, &tagged,
+                    &guarded, &multi, &multi.get_update(1)}) {
+        const auto definitions = f->get_computation_by_name(c->get_name()).size();
         isl_map *before = isl_map_copy(c->get_schedule());
         const bool scheduled = c->vectorize(i, target);
         const auto unchanged = isl_map_is_equal(before, c->get_schedule());
         isl_map_free(before);
-        if (scheduled || unchanged != isl_bool_true) {
+        if (scheduled || unchanged != isl_bool_true ||
+            f->get_computation_by_name(c->get_name()).size() != definitions) {
             ERROR("Expected an unchanged schedule for " << c->get_name(), true);
         }
     }
+}
+
+void stale_vector_tag(const std::string &name, const Halide::Target &target, int height) {
+    var i("i", 0, height), j("j", 0, lanes32);
+    computation fill("fill", {i, j}, expr(1));
+    if (!fill.vectorize(j, target)) {
+        ERROR("Expected a full vector before interchange", true);
+    }
+    // The depth-1 tag would now write past row 3 or drop half of 16 rows.
+    fill.interchange(i, j);
+    buffer out("out", {height, lanes32}, p_int32, a_output);
+    fill.store_in(&out);
+    tiramisu::codegen({&out}, name + ".o", target);
 }
 
 void vector_add(const std::string &name, const Halide::Target &target, int count, int start = 0) {
@@ -176,6 +198,8 @@ int main(int argc, char **argv) try {
     }
     if (name == "rvv_fallbacks") {
         check_fallbacks(target);
+    } else if (name == "rvv_stale_tag_3" || name == "rvv_stale_tag_16") {
+        stale_vector_tag(name, target, name == "rvv_stale_tag_3" ? 3 : 16);
     } else if (name == "rvv_add_i32") {
         vector_add(name, target, length);
     } else if (name.find("rvv_add_i32_") == 0) {

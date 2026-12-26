@@ -76,7 +76,13 @@ tree and Ubuntu's LLVM and Clang 13.0.1 packages. It does not use
 `install_submodules.sh`, which follows remote branches. It only initializes
 the Halide submodule and writes build products under `build/riscv`.
 
-From the project root, run
+To rebuild the complete scalar package from a fresh checkout with no
+existing `build/`, use `JOBS=2 bash tests/riscv/build-kit.sh scalar`. The
+verified archive is `build/riscv/rv64gc-lp64d.tar.gz`. The full script
+also tests the installed compiler and existing x86 examples.
+
+For only the generator and its CTest cases, start in a separate clean
+checkout. From the project root, run
 
 ```bash
 JOBS=2 bash tests/riscv/build-deps.sh

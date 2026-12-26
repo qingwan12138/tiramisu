@@ -33,8 +33,8 @@ taskset() {
         qemu-riscv64 -cpu rv64,v=false "$K3_TEST_CSV" "$seed"
         return
     fi
-    [[ $# == 1 ]] || return 1
-    qemu-riscv64 -cpu rv64,v=true,vext_spec=v1.0,vlen=256,elen=64 "$1"
+    [[ $# == 1 || ( $# == 2 && $1 == ./check_rvv && $2 == --probe ) ]] || return 1
+    qemu-riscv64 -cpu rv64,v=true,vext_spec=v1.0,vlen=256,elen=64 "$@"
 }
 bash() {
     local file=$1
@@ -87,6 +87,7 @@ expect 1 python3 k3.py --check --commit ''
 expect 1 python3 k3.py --check --digest ''
 expect 2 python3 k3.py --ssh k3-fixture --repeat 2
 expect 2 python3 k3.py --ssh k3-fixture --benchmark --repeat 2
+expect 2 python3 k3.py --ssh k3-fixture --benchmark
 expect 1 python3 k3.py --ssh user@unknown
 expect 1 python3 k3.py --ssh k3-fixture --cpu invalid
 expect 77 bash k3.sh

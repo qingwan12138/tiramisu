@@ -1214,6 +1214,11 @@ bool computation::vectorize(var L, const Halide::Target &target)
         (target.arch == Halide::Target::RISCV && !target.has_feature(Halide::Target::RVV)))
         return false;
 
+    // Tags are keyed by name, so they cannot distinguish multiple definitions.
+    // The tail created by separate() would also lose a statement predicate.
+    if (has_multiple_definitions() || get_predicate().is_defined())
+        return false;
+
     const auto type = halide_type_from_tiramisu_type(get_data_type());
     if (type.is_bool() || type.is_handle())
         return false;

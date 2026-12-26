@@ -4920,9 +4920,10 @@ public:
      * natural width for its result type. The caller checks dependencies.
      * Returns true when the schedule was vectorized. Returns false without
      * changing it for scalar RISC-V, unscheduled/inline computations,
-     * nonnumeric results, conflicting tags, or when a fixed rectangular
-     * domain with non-singleton outer loops and a full vector is unproven.
-     * Use the same target for CPU code generation.
+     * predicated or multiply defined computations, nonnumeric results,
+     * conflicting tags, or when a fixed rectangular domain with non-singleton
+     * outer loops and a full vector is unproven. Finish loop reordering and
+     * tiling before vectorizing. Use the same target for CPU code generation.
      */
     bool vectorize(var L, const Halide::Target &target);
 

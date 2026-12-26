@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "riscv_runtime.h"
 #include "rvv_add_i32_1.o.h"
 #include "rvv_add_i32_7.o.h"
 #include "rvv_add_i32_8.o.h"
@@ -13,6 +14,14 @@
 #include "rvv_add_i32_17.o.h"
 
 int main() {
+    // This translation unit runs on RV64GC, even when the kernel is unusable.
+    const unsigned bits = tiramisu::runtime::rvv_bits();
+    std::printf("Edge VLEN=%u\n", bits);
+    if (bits < 256) {
+        std::fputs("SKIP: the X100 target requires usable V with VLEN >= 256\n", stderr);
+        return 77;
+    }
+
     struct Test {
         int length;
         decltype(&rvv_add_i32_1) kernel;
@@ -49,7 +58,10 @@ int main() {
                 b(i) = i * i - 100 + 2 * n;
                 out(i) = -9999;
             }
-            if (test.kernel(a.raw_buffer(), b.raw_buffer(), out.raw_buffer()) != 0) return 1;
+            if (test.kernel(a.raw_buffer(), b.raw_buffer(), out.raw_buffer()) != 0) {
+                std::fprintf(stderr, "FAIL: guarded addition failed for length %d\n", n);
+                return 1;
+            }
             for (int i = 0; i < n; ++i) {
                 const int expected = i * i + 3 * i - 93 + n;
                 if (out(i) != expected) {

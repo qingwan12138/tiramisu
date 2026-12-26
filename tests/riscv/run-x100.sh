@@ -14,13 +14,14 @@ case ${1:-} in
     --probe) mode=probe; shift ;;
     --benchmark) mode=benchmark; shift ;;
 esac
-if (( $# > 1 )) || [[ $# == 1 && ! ${1:-} =~ ^[0-9]+$ ]]; then
-    fail "Usage: $0 [--probe|--benchmark] [linux_cpu_number]" 2
+if (( $# > 1 )) || [[ $# == 1 && ! ${1:-} =~ ^(0|[1-9][0-9]{0,5})$ ]] ||
+   [[ $mode == benchmark && $# != 1 ]]; then
+    fail "Usage: $0 [--probe] [linux_cpu_number] or $0 --benchmark linux_cpu_number" 2
 fi
 
-commands=(taskset dirname uname tr grep)
+commands=(taskset dirname uname tr grep sha256sum)
 if [[ $mode != probe ]]; then
-    commands+=(sha256sum mktemp cp head date tee tar gzip)
+    commands+=(mktemp cp head date tee tar gzip)
     if [[ $mode == benchmark ]]; then commands+=(cat); fi
 fi
 for tool in "${commands[@]}"; do
@@ -31,13 +32,11 @@ type -P true >/dev/null || fail "Install the external 'true' command from coreut
 cd -- "$(dirname -- "$0")"
 [[ $(uname -m) == riscv64 ]] || fail "This launcher requires an RV64 Linux board." 77
 
-if [[ $mode != probe ]]; then
-    sha256sum --strict --check --quiet SHA256SUMS ||
-        fail "Package verification failed. Re-extract the trusted archive into a fresh directory."
-    for file in check_rvv check_rvv_types x100_compare x100_example check_stencil; do
-        [[ -f $file && -x $file ]] || fail "Expected executable ./$file. Check extraction and mount permissions."
-    done
-fi
+sha256sum --strict --check --quiet SHA256SUMS ||
+    fail "Package verification failed. Re-extract the trusted archive into a fresh directory."
+for file in check_rvv check_rvv_types x100_compare x100_example check_stencil check_edges; do
+    [[ -f $file && -x $file ]] || fail "Expected executable ./$file. Check extraction and mount permissions."
+done
 
 # taskset can widen a caller's affinity. Parse the inherited list first and
 # reject malformed or missing data before trying to bind any child process.
@@ -94,9 +93,19 @@ for dir in /sys/devices/system/cpu/cpu[0-9]*; do
         reason="device tree does not identify spacemit,x100"
     elif ! taskset -c "$candidate" true 2>/dev/null; then
         reason="taskset could not bind to this CPU"
+    else
+        # A compatible device tree cannot establish the thread's Linux V policy.
+        # Run only the RV64GC capability check before selecting a CPU.
+        rc=0
+        width=$(taskset -c "$candidate" ./check_rvv --probe) || rc=$?
+        if (( rc == 77 )); then
+            reason="X100 requires usable VLEN=256 (reported ${width:-unknown})"
+        elif (( rc != 0 )) || [[ $width != VLEN=256 ]]; then
+            fail "CPU $candidate: capability probe failed (exit $rc, ${width:-no output})."
+        fi
     fi
     if [[ $mode == probe ]]; then
-        echo "CPU $candidate: ${reason:-eligible X100}"
+        echo "CPU $candidate: ${reason:-eligible X100 VLEN=256}"
     elif [[ $# == 1 && -n $reason ]]; then
         echo "CPU $candidate: $reason" >&2
     fi
@@ -140,7 +149,7 @@ grep -Fxq 'PASS: 3 RVV integer widths' "$result/check.log" ||
 grep -Fxq 'Integer VLEN=256' "$result/check.log" ||
     fail "Integer kernels did not confirm VLEN=256. Inspect $result/check.log." 77
 
-for example in x100_example check_stencil; do
+for example in x100_example check_stencil check_edges; do
     taskset -c "$cpu" "./$example" 2>&1 | tee -a "$result/check.log" ||
         fail "$example failed. Inspect $result/check.log." "$?"
 done
@@ -148,6 +157,10 @@ grep -Fxq 'PASS: application selected rvv' "$result/check.log" ||
     fail "The example did not select the RVV kernel."
 grep -Fxq 'PASS: five-point stencil' "$result/check.log" ||
     fail "Missing stencil success marker. Inspect $result/check.log."
+grep -Fxq 'Edge VLEN=256' "$result/check.log" ||
+    fail "Edge kernels did not confirm VLEN=256. Inspect $result/check.log." 77
+grep -Fxq 'PASS: 6 RVV lengths guarded at both ends' "$result/check.log" ||
+    fail "Missing edge check success marker. Inspect $result/check.log."
 
 files=(build-info.txt report.txt check.log compare.log)
 if [[ $mode == benchmark ]]; then

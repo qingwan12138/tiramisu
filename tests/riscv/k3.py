@@ -50,7 +50,7 @@ def check_kit(expected_commit, expected_digest):
             if item.name == "build-info.txt" and data.split(b"\n", 1)[0] != f"Tiramisu {commit}".encode():
                 raise ValueError("Archive and kit commits differ")
         needed = {"build-info.txt", "run-x100.sh", "check_rvv", "check_rvv_types",
-                  "x100_compare", "x100_example", "check_stencil", "report-x100.py", "HANDOFF.zh-CN.md"}
+                  "x100_compare", "x100_example", "check_stencil", "check_edges", "report-x100.py", "HANDOFF.zh-CN.md"}
         if not needed <= seen.keys():
             raise ValueError("Missing board executables or build information")
         manifest = files["X100-SHA256SUMS"]
@@ -149,6 +149,8 @@ def main():
     parser.add_argument("--commit", help="require this 40-digit Git commit")
     parser.add_argument("--digest", help="require this SHA-256 of K3-SHA256SUMS")
     args = parser.parse_args()
+    if args.benchmark and args.cpu is None:
+        parser.error("--benchmark needs an explicit --cpu from --probe")
     if args.repeat is not None and (args.repeat < 1 or not args.benchmark or args.cpu is None):
         parser.error("--repeat needs a positive count, --benchmark and --cpu")
     if args.ssh is None and (args.probe or args.benchmark or args.cpu is not None):

@@ -147,12 +147,13 @@ def verify(source, expected_commit=None, expected_manifest=None):
     expected = {
         "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels",
                       "PASS: 3 RVV integer widths", "PASS: application selected rvv",
-                      "PASS: five-point stencil"],
+                      "PASS: five-point stencil", "Edge VLEN=256",
+                      "PASS: 6 RVV lengths guarded at both ends"],
         "compare.log": ["VLEN=256", "PASS: 18 GEMM variants"],
     }
     for name, success in expected.items():
         status = [line for line in files[name].splitlines()
-                  if line.startswith(("VLEN=", "Integer VLEN=", "PASS:", "FAIL", "SKIP"))]
+                  if line.startswith(("VLEN=", "Integer VLEN=", "Edge VLEN=", "PASS:", "FAIL", "SKIP"))]
         require(sorted(status) == sorted(success), f"invalid {name}")
     metadata = dict(COMMIT=commit, MANIFEST_SHA256=manifest, CPU=cpu, KERNEL=kernel,
                     MODE=mode, GOVERNOR=governor)
@@ -223,7 +224,8 @@ def self_test():
         "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n"
                        f"MANIFEST_SHA256={digest}\n"),
         "check.log": ("VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n"
-                      "PASS: application selected rvv\nPASS: five-point stencil\n"),
+                      "PASS: application selected rvv\nPASS: five-point stencil\n"
+                      "Edge VLEN=256\nPASS: 6 RVV lengths guarded at both ends\n"),
         "compare.log": "VLEN=256\nPASS: 18 GEMM variants\n",
     }
 
@@ -253,6 +255,8 @@ def self_test():
     reject("report.txt", files["report.txt"].replace(digest, "x" * 64))
     reject("check.log", files["check.log"].replace("256", "128"))
     reject("check.log", files["check.log"].replace("Integer VLEN=256", "Integer VLEN=512"))
+    reject("check.log", files["check.log"].replace("Edge VLEN=256", "Edge VLEN=128"))
+    reject("check.log", files["check.log"].split("PASS: 6 RVV lengths")[0])
     reject("check.log", "VLEN=256\nPASS: 3 RVV kernels\n")
     reject("compare.log", "VLEN=256\nPASS: 6 GEMM variants\n")
     reject("compare.log", "VLEN=256\n" + files["compare.log"])

@@ -45,7 +45,9 @@ gh run download RUN_ID --repo qingwan12138/tiramisu --name x100-rvv1p0-vlen256 -
 cd board-package
 ```
 
-在执行前，用已核实的提交号和 Actions 中 **Prepare the portable K3 kit** 步骤打印的 `K3-SHA256SUMS SHA-256` 核对。该值是清单文件的摘要，和外层 ZIP 或内层 tar.gz 的摘要不同。在 PowerShell 可先用 `Get-FileHash .\K3-SHA256SUMS` 核对。下面两个占位符要换成实际值。
+若产物过期，在已装好[构建依赖](https://github.com/qingwan12138/tiramisu/blob/riscv/tests/riscv/X100.md#reproduce-on-the-host)的独立 Ubuntu 24.04 x86-64 环境中，从没有 `build/` 的干净源码目录执行 `JOBS=2 bash tests/riscv/build-kit.sh x100`。它会在仓库内构建、测试和打包，结果在 `build/rvv-x100/ready/`。保留该次生成的摘要。不同构建的压缩包和清单可能不同，不能混用。
+
+在执行前，用已核实的提交号和 Actions 中 **Build and test AOT kernels and prepare the portable K3 kit** 步骤打印的 `K3-SHA256SUMS SHA-256` 核对。该值是清单文件的摘要，和外层 ZIP 或内层 tar.gz 的摘要不同。在 PowerShell 可先用 `Get-FileHash .\K3-SHA256SUMS` 核对。下面两个占位符要换成实际值。
 
 ```sh
 python3 k3.py --check --commit FULL_COMMIT --digest KIT_DIGEST
@@ -62,7 +64,7 @@ python3 k3.py --ssh k3-x100 --probe
 python3 k3.py --ssh k3-x100
 ```
 
-需要锁定给定版本时，可以在 `--ssh` 和 `--report` 命令后继续传入相同的 `--commit` 和 `--digest`。探测只列出符合条件的核及排除原因。实际验收会在允许使用的 CPU 范围中筛选在线、可绑定、设备树含 `spacemit,x100` 的核心。可追加 `--cpu 4` 指定核，仅在探测确认 CPU 4 可用时这样做。脚本只给子进程绑核，不改变频率或电源策略。主机自动取回一个 `k3-x100-*-results.tar.gz`，并检查其构建清单与提交。若连接中断，按输出的板端目录找回日志，失败时不要将残缺结果当成通过。
+需要锁定给定版本时，可以在 `--ssh` 和 `--report` 命令后继续传入相同的 `--commit` 和 `--digest`。探测会逐核读取当前线程可用的向量宽度，列出 `eligible X100 VLEN=256` 和排除原因，不运行计算内核。实际验收会在允许使用的 CPU 范围中筛选在线、可绑定、设备树含 `spacemit,x100` 的核心。可追加 `--cpu 4` 指定核，仅在探测确认 CPU 4 可用时这样做。脚本只给子进程绑核，不改变频率或电源策略。主机自动取回一个 `k3-x100-*-results.tar.gz`，并检查其构建清单与提交。若连接中断，按输出的板端目录找回日志，失败时不要将残缺结果当成通过。
 
 ## 直接在板上运行
 
@@ -78,7 +80,7 @@ bash k3.sh
 
 ## 判断是否通过
 
-验收需要退出码 0、完整结果包和以下标记。检查覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法、应用端自动选择向量内核、带一圈边界的五点模板计算，以及 3 种尺寸 × 3 种调度 × 2 种指令集的 FP32 GEMM 对照。
+验收需要退出码 0、完整结果包和以下标记。检查覆盖 I32 加法及两种浮点矩阵运算、I8/U16/I64 加法、应用端自动选择向量内核、带一圈边界的五点模板计算、长度为 1、7、8、9、16、17 的数组首尾保护页检查，以及 3 种尺寸 × 3 种调度 × 2 种指令集的 FP32 GEMM 对照。
 
 ```text
 VLEN=256
@@ -87,6 +89,8 @@ Integer VLEN=256
 PASS: 3 RVV integer widths
 PASS: application selected rvv
 PASS: five-point stencil
+Edge VLEN=256
+PASS: 6 RVV lengths guarded at both ends
 PASS: 18 GEMM variants
 ```
 
@@ -104,7 +108,7 @@ riscv64-linux-gnu-g++ -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I. \
   x100_example.cpp gemm_plain_scalar.o gemm_plain_rvv.o -pthread -ldl -lm -o my_example
 ```
 
-要从自己的生成器开始，可参考内层目录的 `stencil_generator.cpp`。同一份源码用已安装的 Tiramisu 生成主机、RV64GC 或 X100 的目标文件。它处理 39×17 的 FP32 图像并生成 37×15 的结果。构建脚本为仓库中的 `tests/riscv/installed.sh`，仅在独立的 Linux 开发环境中使用。
+要从自己的生成器开始，可参考内层目录的 `stencil_generator.cpp`。同一份源码用已安装的 Tiramisu 生成主机、RV64GC 或 X100 的目标文件。它处理 39×17 的 FP32 图像并生成 37×15 的结果。构建脚本为仓库中的 `tests/riscv/installed.sh`，仅在独立的 Linux 开发环境中使用。先做交换和分块，再选择独立循环调用 `vectorize(j, target)`。多定义和带谓词的计算会保留现有调度。不要在向量化后交换循环，以免向量标记落到其他循环上。
 
 ## 在空闲板子上测量
 

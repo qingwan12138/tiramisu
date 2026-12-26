@@ -58,6 +58,38 @@ done
 "$cxx" -std=c++17 -O2 -march=rv64gc -mabi=lp64d -static -I"$include" -I"$src/../../include/tiramisu" -I. \
     "$src/rvv_runner.cpp" "${objects[@]}" -pthread -ldl -lm -o check_rvv
 
+# Probe the exact X100 width without entering the RVV kernels or metadata.
+# Normal correctness runs below continue to accept wider vectors.
+for bits in 0 128 256 512; do
+    cpu=rv64,v=false
+    if [[ $bits != 0 ]]; then cpu="rv64,v=true,vext_spec=v1.0,vlen=$bits,elen=64"; fi
+    rc=0
+    "$qemu" -cpu "$cpu" ./check_rvv --probe > probe.out 2> probe.err || rc=$?
+    if ! printf 'VLEN=%s\n' "$bits" | cmp -s - probe.out; then
+        echo "Unexpected probe output for $cpu" >&2
+        cat probe.out probe.err >&2
+        exit 1
+    fi
+    expected=77
+    if [[ $bits == 256 ]]; then expected=0; fi
+    if [[ $rc != "$expected" ]]; then
+        echo "Expected probe exit $expected on $cpu, got $rc" >&2
+        cat probe.err >&2
+        exit 1
+    fi
+    if [[ $rc == 77 ]]; then
+        grep -Fxq "SKIP: X100 probe requires VLEN=256, got VLEN=$bits" probe.err
+    fi
+done
+check_usage() {
+    local rc=0
+    "$qemu" -cpu rv64,v=false ./check_rvv "$@" > probe.out 2> probe.err || rc=$?
+    [[ $rc == 2 && ! -s probe.out ]]
+    grep -Fxq 'Usage: check_rvv [--probe]' probe.err
+}
+check_usage --unknown
+check_usage --probe extra
+
 for bits in 256 512; do
     cpu="rv64,v=true,vext_spec=v1.0,vlen=$bits,elen=64"
     if [[ $bits == 512 ]]; then cpu+=",rvv_ta_all_1s=on,rvv_ma_all_1s=on"; fi
