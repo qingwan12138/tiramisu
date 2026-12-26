@@ -31,8 +31,10 @@ cmp "$ready/X100-SHA256SUMS" inner/SHA256SUMS
 cxx=${CXX:-g++}
 rvcc=${RISCV_CXX:-riscv64-linux-gnu-g++}
 qemu=${QEMU_RISCV64:-qemu-riscv64}
-common=(-std=c++17 -O2 -pthread -I"$host/include")
-rv=( "${common[@]}" -Iinner -march=rv64gc -mabi=lp64d -fno-lto -static )
+flags=(-std=c++17 -O2 -pthread)
+arch=(-march=rv64gc -mabi=lp64d -fno-lto -static)
+common=("${flags[@]}" -I"$host/include")
+rv=("${common[@]}" -Iinner "${arch[@]}")
 libs=(-ldl -lm)
 runtime=inner/gemm_plain_scalar.o
 kernels=(inner/gemm_wide_plain_scalar.o inner/gemm_wide_plain_rvv.o)
@@ -86,7 +88,20 @@ grep -Eq ' halide_malloc$' runtime-symbols.txt
     -c "$src/parallel_gemm.cpp" -o driver.o
 check_rv driver.o
 ! grep -Eq '_v[0-9]|_zve|_zvl' driver.o.elf || exit 1
-"$rvcc" "${rv[@]}" driver.o "${kernels[@]}" "$runtime" "${libs[@]}" -o board/parallel_gemm
+# Bind the raw samples to the linked input objects. The separate identity
+# object avoids a circular digest. Record the final binary hash independently.
+{
+    echo "Tiramisu $commit"
+    echo "X100-SHA256SUMS $kit"
+    echo "Flags ${flags[*]} ${arch[*]} ${libs[*]}"
+    "$rvcc" --version
+    riscv64-linux-gnu-ld --version
+    sha256sum driver.o "${kernels[@]}" "$runtime"
+} > board/driver-inputs.txt
+driver=$(sha256sum board/driver-inputs.txt | cut -d' ' -f1)
+printf 'extern "C" const char parallel_driver_sha256[] = "%s";\n' "$driver" > identity.cpp
+"$rvcc" "${rv[@]}" -c identity.cpp -o identity.o
+"$rvcc" "${rv[@]}" driver.o identity.o "${kernels[@]}" "$runtime" "${libs[@]}" -o board/parallel_gemm
 check_rv board/parallel_gemm
 for symbol in _start main gemm_wide_plain_scalar; do
     riscv64-linux-gnu-objdump -d --disassemble="$symbol" board/parallel_gemm > "$symbol.asm"
@@ -119,6 +134,7 @@ cp inner/{LICENSE,Halide-LICENSE.txt} board/
     echo "X100-SHA256SUMS $kit"
     "$rvcc" --version
     sha256sum "$runtime" "${kernels[@]}" parallel_audit.o driver.o
+    (cd board && sha256sum driver-inputs.txt parallel_gemm parallel_audit)
     cat audit-symbols.txt board/parallel_gemm.elf
 } > board/build-info.txt
 echo "PASS: verified parallel workload in $out/board from $commit"

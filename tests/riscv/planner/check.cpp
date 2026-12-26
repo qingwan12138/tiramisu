@@ -35,6 +35,27 @@ int main() {
             }
         }
     }
+    // Rounding is intentional here. Reassociating these terms can turn a
+    // left-to-right result of 3.5 into a different value, including 3.0.
+    a.fill(0.0f);
+    b.fill(1.0f);
+    result.fill(0.0f);
+    for (int i = 0; i < rows; ++i) {
+        a(0, i) = 16777216.0f;
+        a(1, i) = 1.0f;
+        a(2, i) = -16777216.0f;
+        a(3, i) = 1.0f;
+    }
+    if (checked_reduction(a.raw_buffer(), b.raw_buffer(), result.raw_buffer())) return 1;
+    volatile float sequential = 0.0f;
+    for (int t = 0; t < depth; ++t) sequential = sequential + a(t, 0) * 1.5f;
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < cols; ++j)
+            if (result(j, i) != sequential) {
+                std::fprintf(stderr, "K order mismatch at (%d,%d): %g != %g\n",
+                             i, j, result(j, i), static_cast<float>(sequential));
+                return 1;
+            }
     std::puts("PASS: ordered FP32 update, shifted origins, both tails and one seed per call");
     return 0;
 }

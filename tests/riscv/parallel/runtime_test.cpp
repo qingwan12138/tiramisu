@@ -38,11 +38,13 @@ void ranges() {
 }
 
 void faults() {
-    enum fault { none, deny, probe_throws, launch_throws, after_release, code, throws };
-    for (fault fail : {none, deny, probe_throws, launch_throws, after_release, code, throws}) {
+    enum fault { none, deny, probe_throws, launch_throws, after_release, after_write, code, throws };
+    for (fault fail : {none, deny, probe_throws, launch_throws, after_release, after_write, code, throws}) {
         constexpr size_t workers = 4, n = 13;
         std::array<std::atomic<int>, n> output;
         for (auto &cell : output) cell.store(3);
+        std::array<std::atomic<int>, workers> checks;
+        for (auto &counter : checks) counter.store(0);
         std::atomic<size_t> probes{0}, scalar_calls{0}, vector_calls{0};
         const auto caller = std::this_thread::get_id();
         auto probe = [&](size_t i) {
@@ -68,8 +70,11 @@ void faults() {
             if (r.worker == 1 && fail == throws) throw std::runtime_error("kernel");
             return r.worker == 1 && fail == code ? -17 : 0;
         };
-        const auto res = detail::dispatch(n, workers, 1, scalar, vector, probe,
-            [&](size_t i) { return fail != after_release || i != 1; }, launch);
+        auto valid = [&](size_t i) {
+            const int visit = ++checks[i];
+            return i != 1 || (fail != after_release && !(fail == after_write && visit == 2));
+        };
+        const auto res = detail::dispatch(n, workers, 1, scalar, vector, probe, valid, launch);
         if (fail == deny || fail == probe_throws || fail == launch_throws) {
             check(res.path == (fail == launch_throws ? path::startup : path::preflight) &&
                   !res.status && res.workers == 1 && scalar_calls == 1 && vector_calls == 0, "rejected team");
@@ -78,6 +83,9 @@ void faults() {
             check(res.path == path::vector && res.workers == workers && !scalar_calls, "never replay a released job");
             check((res.status == 0) == (fail == none), "failure propagation");
             if (fail == code) check(res.status == -17, "kernel error code");
+            if (fail == after_write)
+                check(checks[1] == 2 && vector_calls == workers && res.status == -EIO,
+                      "post-write affinity failure");
         }
         for (auto &cell : output) {
             check(cell.load() == 4 || (fail == after_release && cell.load() == 3), "initial value applied at most once");

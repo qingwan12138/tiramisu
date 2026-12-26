@@ -25,7 +25,8 @@ cxx=${CXX:-g++}
 "$cxx" -std=c++17 -O2 -I"$host/include" -I"$deps/include" generator.cpp \
     -L"$host/lib" -L"$deps/lib" -Wl,-rpath-link,"$deps/lib" \
     -ltiramisu -lHalide -lisl -pthread -ldl -o generator
-for mode in predicate multiple tagged overlap reordered check emit; do
+for mode in predicate multiple tagged overlap reordered seed-let seed-library seed-drop \
+            input-let input-library input-drop manual edge cycle constant occupied check emit; do
     echo "Installed register planner: $mode"
     LD_LIBRARY_PATH="$host/lib:$deps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./generator "$mode"
 done

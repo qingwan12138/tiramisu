@@ -67,68 +67,100 @@ inline std::string key(const register_plan &p) {
     return result;
 }
 
-// Plain expression placeholders do not enter var's global declaration table.
-struct index_symbol : expr {
-    explicit index_symbol(const char *id) : expr(int32_t(0)) {
-        name = id;
-        etype = e_var;
-    }
-};
+// These tokens exist only in the analysis expression. Their operation is
+// distinct from a captured variable or invariant, even one of the same name.
+// Scope the token to one live analysis (or the expression frozen by apply).
+// Neither the marker nor the local cookie reaches a cache record or codegen.
+inline expr token(int axis, const void *owner) {
+    const auto cookie = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(owner));
+    return expr(o_call, "@tiramisu.index", {expr(axis), expr(cookie)}, p_int32);
+}
+
+inline int token_axis(const expr &e, const void *owner) {
+    if (e.get_expr_type() != e_op || e.get_op_type() != o_call ||
+        e.get_data_type() != p_int32 || e.get_name() != "@tiramisu.index" ||
+        e.get_arguments().size() != 2) return -1;
+    const auto &cookie = e.get_arguments().back();
+    if (!cookie.is_integer() || cookie.get_data_type() != p_uint64 ||
+        cookie.get_uint64_value() != reinterpret_cast<std::uintptr_t>(owner)) return -1;
+    const auto &axis = e.get_arguments().front();
+    if (!axis.is_integer() || axis.get_data_type() != p_int32) return -1;
+    const int value = axis.get_int32_value();
+    return value >= 0 && value < 3 ? value : -1;
+}
 
 struct range {
     int64_t lo, hi;
     unsigned axes;
+    int64_t magnitude;  // Bound on partial sums in the int-based ISL access builder.
 };
 
 struct access_analysis {
     const computation &seed;
     const buffer &out;
     int rows, cols, first, count, row_min, col_min;
-    std::string names[3];
+    std::string names[2];
     int output_reads = 0;
     int input_reads = 0;
     tile_resources resources;
     std::string signature;
     bool inspecting_seed = true;
+    const void *owner = this;
+
+    int axis(const expr &e) const {
+        if (!inspecting_seed) return token_axis(e, owner);
+        if (e.get_expr_type() != e_var || e.get_data_type() != p_int32) return -1;
+        if (e.get_name() == names[0]) return 0;
+        if (e.get_name() == names[1]) return 1;
+        return -1;
+    }
 
     // Every intermediate must fit the signed loop index. Restrict products
     // to an integer constant times an affine expression.
     const char *bound(const expr &e, range &v) {
         if (e.get_data_type() != p_int32) return "index-type";
         if (e.is_integer()) {
-            v = {e.get_int_val(), e.get_int_val(), 0};
-        } else if (e.get_expr_type() == e_var) {
+            const auto value = e.get_int_val();
+            field(signature, "literal" + std::to_string(value));
+            // Even a zero term can be visited with a large nested coefficient.
+            v = {value, value, 0, std::max<int64_t>(1, value < 0 ? -value : value)};
+        } else if (const int d = axis(e); d >= 0) {
+            field(signature, "axis" + std::to_string(d));
             const int origins[] = {row_min, col_min, first};
             const int sizes[] = {rows, cols, count};
-            for (int d = 0; d < (inspecting_seed ? 2 : 3); ++d) {
-                if (names[d] == e.get_name()) {
-                    v = {origins[d], int64_t(origins[d]) + sizes[d] - 1, 1u << d};
-                    return nullptr;
-                }
-            }
+            const int64_t origin = origins[d];
+            // A tiled index expands to block, group, lane and origin terms.
+            // Bound their absolute sum for any valid tile and vector width.
+            const int64_t magnitude = inspecting_seed || d == 2 ? 1 :
+                (origin < 0 ? -origin : origin) + sizes[d] + 25 * 256 + 2;
+            v = {origin, origin + sizes[d] - 1, 1u << d, magnitude};
+        } else if (e.get_expr_type() == e_var) {
             return "symbolic-index";
         } else if (e.get_expr_type() == e_op && e.get_n_arg() == 2) {
+            field(signature, "binary" + std::to_string(e.get_op_type()));
             range a{}, b{};
             if (auto error = bound(e.get_operand(0), a)) return error;
             if (auto error = bound(e.get_operand(1), b)) return error;
             if (e.get_op_type() == o_add)
-                v = {a.lo + b.lo, a.hi + b.hi, a.axes | b.axes};
+                v = {a.lo + b.lo, a.hi + b.hi, a.axes | b.axes, a.magnitude + b.magnitude};
             else if (e.get_op_type() == o_sub)
-                v = {a.lo - b.hi, a.hi - b.lo, a.axes | b.axes};
-            else if (e.get_op_type() == o_mul && (!a.axes || !b.axes)) {
-                if (b.axes) std::swap(a, b);
-                v = {a.lo * b.lo, a.hi * b.lo, a.axes};
+                v = {a.lo - b.hi, a.hi - b.lo, a.axes | b.axes, a.magnitude + b.magnitude};
+            // get_constraint_for_access only lowers a literal factor.
+            else if (e.get_op_type() == o_mul &&
+                     (e.get_operand(0).is_integer() || e.get_operand(1).is_integer())) {
+                if (e.get_operand(0).is_integer()) std::swap(a, b);
+                v = {a.lo * b.lo, a.hi * b.lo, a.axes, a.magnitude * b.magnitude};
                 if (v.lo > v.hi) std::swap(v.lo, v.hi);
             } else return "non-affine-index";
-            if (v.lo < INT32_MIN || v.hi > INT32_MAX) return "index-overflow";
         } else return "indirect-index";
+        if (v.lo < INT32_MIN || v.hi > INT32_MAX || v.magnitude > INT32_MAX)
+            return "index-overflow";
         return nullptr;
     }
 };
 
 inline bool same_cell(const expr &a, const expr &b, const access_analysis &s) {
-    return a.get_expr_type() == e_var && a.get_name() == s.names[0] &&
-           b.get_expr_type() == e_var && b.get_name() == s.names[1];
+    return s.axis(a) == 0 && s.axis(b) == 1;
 }
 
 // Compare the actual ISL domain and storage map, including nonzero origins,
@@ -163,6 +195,18 @@ inline bool dense_box(const computation &c, isl_map *access, int rows, int cols,
 // Keep the subset of graph internals used for inspection in one place.
 // The only mutating member is the exception boundary around construction.
 struct graph_reader {
+    static bool ordinary(const computation &c) {
+        return !c.is_let_stmt() && !c.is_library_call() && !c.should_drop_rank_iter() &&
+               !c._is_nonblock_or_async && !c.wait_access_map;
+    }
+
+    static bool names_available(const function &f, const std::string &id) {
+        if (!f.get_computation_by_name(id).empty() || f.get_buffers().count(id)) return false;
+        for (const char *suffix : {"io", "jo", "k", "r", "g", "v"})
+            if (var::declared_vars.count(id + suffix)) return false;
+        return true;
+    }
+
     static const buffer *binding(const computation &c) {
         auto *access = c.get_access_relation();
         if (!access || !isl_map_get_tuple_name(access, isl_dim_out)) return nullptr;
@@ -180,6 +224,15 @@ struct graph_reader {
             f->use_low_level_scheduling_commands) return "unsupported-schedule";
         if (seed.has_multiple_definitions()) return "multiple-definitions";
         if (seed.get_predicate().is_defined()) return "predicated-seed";
+        if (!ordinary(seed)) return "special-seed";
+        if (!global::is_auto_data_mapping_set()) return "manual-data-mapping";
+        if (!f->invariants.empty() || f->context_set) return "symbolic-context";
+        if (f->starting_computations.size() != 1 || !f->starting_computations.count(&seed))
+            return "nontrivial-ordering";
+        for (const auto &edges : f->sched_graph)
+            if (!edges.second.empty()) return "nontrivial-ordering";
+        for (const auto &edges : f->sched_graph_reversed)
+            if (!edges.second.empty()) return "nontrivial-ordering";
         if (seed.get_data_type() != p_float32 || out.get_elements_type() != p_float32)
             return "non-fp32-output";
         if (!seed.get_associated_let_stmts().empty()) return "indirect-seed";
@@ -235,6 +288,7 @@ struct graph_reader {
         auto defs = s.seed.get_function()->get_computation_by_name(e.get_name());
         if (defs.size() != 1 || defs.front()->has_multiple_definitions()) return "ambiguous-load";
         auto &src = *defs.front();
+        if (!ordinary(src)) return "special-load";
         if (src.get_predicate().is_defined() || src.is_inline_computation())
             return "predicated-or-inline-load";
         const auto *b = binding(src);
@@ -266,8 +320,6 @@ struct graph_reader {
         if (r.lo < 0 || c.lo < 0 || r.hi >= rows || c.hi >= cols) return "out-of-bounds-read";
         field(s.signature, std::to_string(rows));
         field(s.signature, std::to_string(cols));
-        field(s.signature, a[0].to_str());
-        field(s.signature, a[1].to_str());
         if (!s.inspecting_seed) {
             if (++s.input_reads > 32) return "too-many-inputs";
             const unsigned varying = r.axes | c.axes;
@@ -318,6 +370,7 @@ struct graph_reader {
         auto forward = f.sched_graph;
         auto reverse = f.sched_graph_reversed;
         auto buffers = f.buffers_list;
+        auto variables = var::declared_vars;
         try {
             build();
         } catch (...) {
@@ -328,6 +381,7 @@ struct graph_reader {
             f.sched_graph.swap(forward);
             f.sched_graph_reversed.swap(reverse);
             f.buffers_list.swap(buffers);
+            var::declared_vars.swap(variables);
             keep.resize(size);
             throw;
         }
@@ -381,11 +435,8 @@ register_plan inspect_problem(computation &seed, buffer &out, int rows, int cols
     if (s.output_reads > 1) return stop("multiple-seed-reads");
     s.inspecting_seed = false;
     s.output_reads = 0;
-    const index_symbol i("tiramisuRow"), j("tiramisuColumn"), k("tiramisuStep");
-    s.names[0] = i.get_name();
-    s.names[1] = j.get_name();
-    s.names[2] = k.get_name();
-    const expr value = update(expr(i), expr(j), expr(k));
+    if (frozen) s.owner = frozen;
+    const expr value = update(token(0, s.owner), token(1, s.owner), token(2, s.owner));
     if (auto error = graph_reader::inspect(value, s)) return stop(error);
     if (s.output_reads != 1) return stop("expected-one-accumulator-read");
     if (frozen) *frozen = value;
@@ -410,20 +461,22 @@ register_plan inspect_problem(computation &seed, buffer &out, int rows, int cols
         if (options.required && p.state == decision::unchanged) p.state = decision::invalid;
     }
     p.assumptions = "checked: dense maps, bounded affine reads, one self-update, ordered K; "
-                    "caller: pure callback, dense runtime strides, no input/output alias";
+                    "caller: pure symbolic callback, dense runtime strides, no input/output alias";
     return p;
 }
 
 // Use the expression that passed analysis. Do not call user code again while
 // materializing the rectangles.
-inline expr instantiate(const expr &e, const expr &i, const expr &j, const expr &k) {
-    if (e.get_expr_type() == e_var) {
-        if (e.get_name() == "tiramisuRow") return i;
-        if (e.get_name() == "tiramisuColumn") return j;
-        if (e.get_name() == "tiramisuStep") return k;
-        throw std::logic_error("Unbound index in a checked update");
+inline expr instantiate(const expr &e, const expr &i, const expr &j, const expr &k,
+                        const void *owner) {
+    switch (token_axis(e, owner)) {
+        case 0: return i;
+        case 1: return j;
+        case 2: return k;
     }
-    return e.apply_to_operands([&](const expr &arg) { return instantiate(arg, i, j, k); });
+    if (e.get_expr_type() == e_op && e.get_op_type() == o_call)
+        throw std::logic_error("Unexpected call in a checked index");
+    return e.apply_to_operands([&](const expr &arg) { return instantiate(arg, i, j, k, owner); });
 }
 
 template<class Update>
@@ -435,7 +488,7 @@ bool build(stages &keep, const std::string &prefix, computation &seed, buffer &o
     auto *f = global::get_implicit_function();
     if (!f || !valid_prefix(prefix) || regions.empty()) return false;
     for (std::size_t n = 0; n < regions.size(); ++n)
-        if (!f->get_computation_by_name(prefix + std::to_string(keep.size() + n)).empty())
+        if (!graph_reader::names_available(*f, prefix + std::to_string(keep.size() + n)))
             return false;
     keep.reserve(keep.size() + regions.size());
     graph_reader::construct(keep, *f, [&] {
@@ -482,7 +535,10 @@ bool build(stages &keep, const std::string &prefix, computation &seed, buffer &o
 
 // Analyze a single ordered FP32 reduction before adding any updates. The
 // seed initializes C exactly once. The callback takes logical i, j, k and
-// must be pure. Only the caller knows the physical runtime buffers.
+// must be pure. Treat these as opaque symbolic integers. Do not branch on
+// their names, representation or identity. Only the caller knows the
+// physical runtime buffers. A declined transform does not validate the
+// original program or authorize an out-of-bounds access.
 template<class Update>
 register_plan analyze(computation &seed, buffer &out, int rows, int cols, int first, int count,
                       const Halide::Target &target, cell_contract contract, Update update,
@@ -509,7 +565,7 @@ bool apply(stages &keep, const std::string &prefix, computation &seed, buffer &o
     auto emit = [&](const expr &i, const expr &j, const expr &k) {
         return register_detail::instantiate(frozen,
             plan.options.row_min ? i + plan.options.row_min : i,
-            plan.options.col_min ? j + plan.options.col_min : j, k);
+            plan.options.col_min ? j + plan.options.col_min : j, k, &frozen);
     };
     return register_detail::build(keep, prefix, seed, out, rows, cols, first, count,
                                   target, fresh.tile, emit);

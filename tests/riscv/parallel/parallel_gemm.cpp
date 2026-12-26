@@ -24,6 +24,7 @@
 #ifndef PARALLEL_VERIFY_ONLY
 #include <chrono>
 #include <sys/utsname.h>
+extern "C" const char parallel_driver_sha256[];
 #endif
 
 namespace {
@@ -31,6 +32,7 @@ using namespace tiramisu::runtime;
 using Halide::Runtime::Buffer;
 using CPUs = std::vector<int>;
 using Kernel = decltype(&gemm_wide_plain_scalar);
+enum class Pattern { exact, fractional, ordered };
 constexpr int slab = 96, n = 128, k = 96, seed = 17, minimum = 2;
 static_assert(x100_test::shapes[1].rows == slab && x100_test::shapes[1].cols == n &&
               x100_test::shapes[1].inner == k, "X100 wide kernel changed");
@@ -72,9 +74,29 @@ struct Gemm {
     Guard a, b, c;
     std::vector<double> ref, bound;
 
-    Gemm(int count, bool high, bool fractional, int input_seed = seed)
+    Gemm(int count, bool high, Pattern pattern = Pattern::exact, int input_seed = seed)
         : blocks(count), m(count * slab), a(m * k, high), b(k * n, high), c(m * n, high),
           ref(m * n), bound(m * n) {
+        if (pattern == Pattern::ordered) {
+            // FP32 round-to-nearest-even drops the unit between +2^24
+            // and -2^24. Reassociation can add it to the final term.
+            // Test both ends of K in each slab with a nonzero result.
+            std::fill_n(a.data, m*k, 0.f);
+            std::fill_n(b.data, k*n, 1.f);
+            for (int i = 0; i < m; ++i) {
+                const int base = i*k + (i % 2 ? k - 4 : 0);
+                a.data[base] = 16777216.f;
+                a.data[base+1] = 1.f;
+                a.data[base+2] = -16777216.f;
+                a.data[base+3] = float(7 + i % 13);
+                std::fill_n(ref.data() + i*n, n, 7 + i % 13);
+            }
+            a.readonly();
+            b.readonly();
+            reset();
+            return;
+        }
+        const bool fractional = pattern == Pattern::fractional;
         for (int i = 0; i < m; ++i)
             for (int l = 0; l < k; ++l)
                 a.data[i*k+l] = ((17*i + 11*l + i*l + input_seed) % 83 - 41) / (fractional ? 13.f : 8.f);
@@ -123,8 +145,8 @@ struct Gemm {
 };
 
 void scalar_check(Gemm &g) {
-    g.reset();
     for (int pass = 0; pass < 2; ++pass) {
+        g.reset();
         const auto result = parallel_x100_blocks(g.blocks, {},
             [&](block_range r) { return g.run(r, gemm_wide_plain_scalar); },
             [](block_range) { return -1; });
@@ -138,12 +160,12 @@ void scalar_check(Gemm &g) {
 // and both linked kernels. It cannot attest the host CPU model or K3 affinity.
 int verify_only() {
     const unsigned bits = rvv_bits();
-    for (bool high : {false, true}) {
-        Gemm g(3, high, high);
+    for (auto pattern : {Pattern::exact, Pattern::fractional, Pattern::ordered}) {
+        Gemm g(3, pattern == Pattern::fractional, pattern);
         scalar_check(g);
         for (bool reject_one : {true, false}) {
-            g.reset();
             for (int pass = 0; pass < 2; ++pass) {
+                g.reset();
                 std::atomic<int> vectors{0};
                 auto scalar = [&](block_range r) { return g.run(r, gemm_wide_plain_scalar); };
                 auto vector = [&](block_range r) {
@@ -221,26 +243,28 @@ std::vector<CPUs> matrix(const CPUs &cpus) {
 
 void verify(const std::vector<CPUs> &teams) {
     const auto &all = teams.back();
-    for (bool high : {false, true}) for (bool fractional : {false, true}) {
-        Gemm g(minimum * int(all.size()) + 1, high, fractional);
+    for (bool high : {false, true}) for (auto pattern : {Pattern::exact, Pattern::fractional, Pattern::ordered}) {
+        Gemm g(minimum * int(all.size()) + 1, high, pattern);
         scalar_check(g);
         for (const auto &cpus : teams) {
-            g.reset();
             for (int pass = 0; pass < 2; ++pass) {
+                g.reset();
                 require_vector(execute(g, cpus), cpus.size());
                 g.check();
             }
-            std::fprintf(stderr, "PASS: workers=%zu blocks=%d high=%d fractional=%d passes=2\n",
-                         cpus.size(), g.blocks, high, fractional);
+            const char *name = pattern == Pattern::ordered ? "ordered-k" :
+                               pattern == Pattern::fractional ? "fractional" : "exact";
+            std::fprintf(stderr, "PASS: workers=%zu blocks=%d high=%d pattern=%s passes=2\n",
+                         cpus.size(), g.blocks, high, name);
         }
     }
-    Gemm small(minimum * int(all.size()) - 1, false, false);
+    Gemm small(minimum * int(all.size()) - 1, false);
     auto result = execute(small, all);
     require(result.path == parallel_path::small && !result.status, "small workload fallback");
     small.check();
     std::fprintf(stderr, "PASS: serial threshold=%d blocks per worker\n", minimum);
 
-    Gemm repeated(minimum * int(all.size()), false, false);
+    Gemm repeated(minimum * int(all.size()), false);
     cpu_set_t inherited{};
     require(!sched_getaffinity(0, sizeof(inherited), &inherited), "read inherited mask");
     int excluded = 0;
@@ -268,7 +292,7 @@ void verify(const std::vector<CPUs> &teams) {
     const auto half = all.begin() + all.size() / 2;
     CPUs first(all.begin(), all.size() == 1 ? all.end() : half), second(half, all.end());
     auto concurrent = [](const CPUs &cpus, int input_seed) {
-        Gemm g(minimum * int(cpus.size()) + 1, false, false, input_seed);
+        Gemm g(minimum * int(cpus.size()) + 1, false, Pattern::exact, input_seed);
         for (int pass = 0; pass < 8; ++pass) {
             g.reset();
             require_vector(execute(g, cpus), cpus.size());
@@ -292,14 +316,14 @@ int board(bool timing) {
     require(!sched_getaffinity(0, sizeof(original), &original), "caller affinity");
     const auto cpus = eligible();
     if (cpus.empty()) {
-        Gemm scalar(1, false, false);
+        Gemm scalar(1, false);
         scalar_check(scalar);
         std::fputs("SKIP: no allowed online X100 with usable VLEN=256. Scalar GEMM passed.\n", stderr);
         return 77;
     }
     const auto teams = matrix(cpus);
-    std::fprintf(stderr, "Commit=%s kit=%s workers=%zu mode=%s\n", PARALLEL_COMMIT,
-                 PARALLEL_KIT, cpus.size(), timing ? "measure" : "verify");
+    std::fprintf(stderr, "Commit=%s kit=%s driver=%s workers=%zu mode=%s\n", PARALLEL_COMMIT,
+                 PARALLEL_KIT, parallel_driver_sha256, cpus.size(), timing ? "measure" : "verify");
     verify(teams);
     require(!sched_getaffinity(0, sizeof(after), &after) && CPU_EQUAL(&original, &after),
             "caller affinity changed");

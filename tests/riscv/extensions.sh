@@ -47,7 +47,7 @@ for module; do
     case "$module" in
         legacy) build=(python3 -I -B "$src/coverage/legacy/run.py") ;;
         matrix) build=(bash "$src/coverage/matrix/build.sh") ;;
-        planner|parallel) build=(bash "$src/$module/build.sh") ;;
+        planner|parallel|selection) build=(bash "$src/$module/build.sh") ;;
         *) echo "Unknown module: $module" >&2; exit 2 ;;
     esac
     out=$stage/$module

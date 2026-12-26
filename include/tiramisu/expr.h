@@ -25,6 +25,7 @@ namespace tiramisu
 {
 class function;
 class computation;
+namespace schedule { struct graph_reader; }
 
 std::string generate_new_variable_name();
 std::string str_from_tiramisu_type_expr(tiramisu::expr_t type);
@@ -1730,6 +1731,7 @@ public:
 class var: public tiramisu::expr
 {
     friend computation;
+    friend schedule::graph_reader;
 private:
     // TODO if more than one scope, variables are to be declared per scope
     /**

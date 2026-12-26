@@ -68,6 +68,15 @@ int main(int argc, char **argv) try {
     else if (mode == "tagged") seed.tag_unroll_level(0);
     else if (mode == "overlap") seed.store_in(&z, {i - row_origin, expr(0)});
     else if (mode == "reordered") seed.interchange(i, j);
+    else if (mode == "seed-let") seed.mark_as_let_statement();
+    else if (mode == "seed-library") seed.mark_as_library_call();
+    else if (mode == "seed-drop") seed.drop_rank_iter(i);
+    else if (mode == "input-let") a.mark_as_let_statement();
+    else if (mode == "input-library") a.mark_as_library_call();
+    else if (mode == "input-drop") a.drop_rank_iter(r);
+    else if (mode == "manual") global::set_auto_data_mapping(false);
+    else if (mode == "edge") seed.after(a, computation::root);
+    else if (mode == "cycle") seed.after(seed, computation::root);
 
     auto *before = isl_map_copy(seed.get_schedule());
     auto original = [&] {
@@ -79,19 +88,43 @@ int main(int argc, char **argv) try {
     else if (mode == "tagged") unchanged(analyze(options), "existing-schedule-tag");
     else if (mode == "overlap") unchanged(analyze(options), "non-dense-output-domain-or-map");
     else if (mode == "reordered") unchanged(analyze(options), "transformed-seed");
-    else if (mode == "check" || mode == "emit") {
+    else if (mode == "seed-let" || mode == "seed-library" || mode == "seed-drop")
+        unchanged(analyze(options), "special-seed");
+    else if (mode == "input-let" || mode == "input-library" || mode == "input-drop")
+        unchanged(analyze(options), "special-load");
+    else if (mode == "manual") unchanged(analyze(options), "manual-data-mapping");
+    else if (mode == "edge" || mode == "cycle") unchanged(analyze(options), "nontrivial-ordering");
+    else if (mode == "constant") {
+        // Declared after the iteration domains, so the ISL seed stays static.
+        constant fixed("tiramisuStep", expr(step_origin));
+        auto fixed_column = [&](expr u, expr v, expr t) {
+            return seed(u, v) + a(u - row_origin, static_cast<expr>(fixed) - step_origin) *
+                   b(t - step_origin, v - col_origin);
+        };
+        unchanged(sch::analyze(seed, z, rows, cols, step_origin, depth, target, contract,
+                               fixed_column, options), "symbolic-context");
+    } else if (mode == "occupied") {
+        const auto checked = analyze(options);
+        var occupied(p_float32, "candidate0r");
+        check(checked.state == sch::decision::applied && !apply(checked, "candidate"),
+              "predeclared iterator");
+        check(!sch::register_block(keep, "candidate", seed, z, rows, cols, step_origin,
+                                   depth, target, {4, 2}, contract, update), "legacy iterator collision");
+    } else if (mode == "check" || mode == "emit") {
         const auto checked = analyze(options);
         check(checked.state == sch::decision::applied, "Expected a tile, got " + checked.reason);
         check(checked.lanes == 8 && !checked.cache_hit && !checked.cache_key.empty(),
               "Wrong width or cache state");
         original();
-        const auto record = sch::cache_record(checked, "r4g2");
+        const std::string choice = "r6g2";
+        check(checked.variant != choice, "offline fixture must override the cost minimum");
+        const auto record = sch::cache_record(checked, choice);
         check(!record.empty() && sch::cache_record(checked, "r99g1").empty(), "cache candidates");
         if (mode == "emit") {
             std::ifstream file("offline.record", std::ios::binary);
             options.cached_record.assign(std::istreambuf_iterator<char>(file), {});
             const auto cached = analyze(options);
-            check(cached.cache_hit && cached.variant == "r4g2", "offline cache round trip");
+            check(cached.cache_hit && cached.variant == choice, "offline cache round trip");
             check(apply(cached, "candidate") && !keep.empty(), "apply failed");
             isl_map_free(before);
             tiramisu::codegen({&x, &y, &z}, "checked_reduction.o", target);
@@ -133,6 +166,21 @@ int main(int argc, char **argv) try {
         reject([&](expr u, expr v, expr t) { return seed(u, v) + a(u + INT32_MAX, t); },
                "index-overflow");
         reject([&](expr u, expr v, expr t) { return seed(u, v) + a(u * t, t); }, "non-affine-index");
+        reject([&](expr u, expr v, expr t) {
+            return seed(u, v) + a((u - row_origin) * (expr(2) - expr(1)), t - step_origin);
+        }, "non-affine-index");
+        var fixed_step("tiramisuStep"), fixed_row("tiramisuRow"), same_name("@tiramisu.index");
+        reject([&](expr u, expr v, expr) {
+            return seed(u, v) + a(u - row_origin, fixed_step - step_origin);
+        }, "symbolic-index");
+        reject([&](expr, expr v, expr) { return prior(fixed_row, v); }, "cross-cell-dependence");
+        reject([&](expr, expr v, expr) { return prior(same_name, v); }, "cross-cell-dependence");
+        reject([&](expr, expr v, expr) {
+            return prior(expr(o_call, "@tiramisu.index", {expr(0), expr(uint64_t(0))}, p_int32), v);
+        }, "cross-cell-dependence");
+        reject([&](expr u, expr v, expr t) {
+            return seed(u, v) + a(u - row_origin, ((t * 0) * INT32_MAX) * 2);
+        }, "index-overflow");
         reject([&](expr u, expr v, expr) { return seed(u, v) + prior(u, v); },
                "expected-one-accumulator-read");
         reject([&](expr u, expr v, expr) {
@@ -182,7 +230,7 @@ int main(int argc, char **argv) try {
             miss(other);
         }
         other.cached_record = record;
-        other.cached_record[other.cached_record.find("r4g2") + 3] = '4';
+        other.cached_record[other.cached_record.find(choice) + 1] = '4';
         miss(other);
         other.cached_record = record;
         other.cached_record[0] = 'X';

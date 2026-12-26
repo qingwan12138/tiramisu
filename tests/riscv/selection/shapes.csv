@@ -1,0 +1,12 @@
+shape,m,n,k,split
+square,64,64,64,development
+wide,96,128,96,development
+tail,36,67,52,development
+rect,48,80,40,regression
+odd,37,71,53,regression
+shortcol,5,7,11,regression
+aligned,32,96,48,heldout
+mixed,60,112,37,heldout
+prime,43,73,29,heldout
+narrow,11,17,13,heldout
+tiny,7,9,3,heldout

@@ -7,7 +7,8 @@ using namespace tiramisu;
 // NAME M N K MODE. The symbol never controls scheduling. The register-tile
 // parameters are read from MODE, e.g. r4g2 for four rows and two vector groups.
 int main(int argc, char **argv) try {
-    if (argc != 6) return 2;
+    const bool checked = argc == 7 && std::string(argv[6]) == "--checked";
+    if (!checked && argc != 6) return 2;
     const std::string name = argv[1], mode = argv[5];
     if (!std::regex_match(name, std::regex("[A-Za-z][A-Za-z0-9_]*"))) return 2;
     auto dimension = [](const std::string &arg) {
@@ -18,10 +19,13 @@ int main(int argc, char **argv) try {
     const int m = dimension(argv[2]), n = dimension(argv[3]), depth = dimension(argv[4]);
     std::smatch parts;
     const bool blocked = std::regex_match(mode, parts, std::regex("r([1-9][0-9]?)g([1-9][0-9]?)"));
-    if (!blocked && mode != "plain" && mode != "tiled" && mode != "unrolled") return 2;
+    if (!blocked && mode != "plain" && mode != "tiled" && mode != "unrolled" &&
+        !(checked && (mode == "automatic" || mode == "scalar"))) return 2;
 
     init(name);
-    auto target = spacemit_x100_target();
+    using T = Halide::Target;
+    auto target = mode == "scalar" ? T(T::Linux, T::RISCV, 64) : spacemit_x100_target();
+    if (checked) target.set_feature(T::StrictFloat);
     target.set_feature(Halide::Target::NoRuntime);
     var i("i", 0, m), j("j", 0, n), k("k", 0, depth);
     input a("a", {i, k}, p_float32), b("b", {k, j}, p_float32);
@@ -41,7 +45,30 @@ int main(int argc, char **argv) try {
         return zero(row, col) + a(row, step - origin) * b(step - origin, col);
     };
     bool applied = false;
-    if (blocked) {
+    if (checked && (blocked || mode == "automatic")) {
+        schedule::plan_options opts;
+        opts.mode = blocked ? schedule::policy::explicit_tile : schedule::policy::automatic;
+        if (blocked) opts.tile = {std::stoi(parts[1].str()), std::stoi(parts[2].str())};
+        const auto contract = schedule::cell_contract::independent_dense_no_alias;
+        const auto plan = schedule::analyze(zero, z, m, n, origin, depth, target, contract, update, opts);
+        std::cout << "DECISION " << plan.variant << ' ' << plan.reason << ' ' << plan.version << ' '
+                  << plan.lanes << ' ' << plan.tile.rows << ' ' << plan.tile.groups << '\n'
+                  << "Assumptions " << plan.assumptions << '\n';
+        for (const auto &e : plan.candidates) {
+            std::cout << "Candidate " << e.variant << " score=" << e.score << " registers="
+                      << e.registers << " bodies=" << e.code_size << " rejected=" << e.rejected << '\n';
+        }
+        if (plan.state == schedule::decision::invalid)
+            throw std::invalid_argument(plan.reason);
+        if (plan.state == schedule::decision::applied) {
+            applied = schedule::apply(keep, "block", zero, z, m, n, origin, depth,
+                                      target, contract, update, plan);
+            if (!applied) throw std::logic_error("Stale plan");
+        } else if (plan.reason != "short-columns" && plan.reason != "short-reduction" &&
+                   plan.reason != "prefer-original") {
+            throw std::logic_error("Unexpected fallback: " + plan.reason);
+        }
+    } else if (blocked) {
         schedule::register_tile tile{std::stoi(parts[1].str()), std::stoi(parts[2].str())};
         if (tile.rows * tile.groups > 24) return 2;
         if (schedule::register_block(keep, "test", zero, z, m, n, origin, depth, target,

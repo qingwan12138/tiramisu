@@ -8,7 +8,7 @@ import re
 from statistics import median
 import sys
 
-HEADER = ("schema,commit,kit_sha256,model,cpus,vlen_bits,kernel,governors,run_id,seed,"
+HEADER = ("schema,commit,kit_sha256,model,cpus,vlen_bits,kernel,governors,driver_sha256,run_id,seed,"
           "blocks,m,n,k,min_blocks,warmups,round,position,threads,calls,elapsed_ns,worker_ns")
 ROUNDS = 24
 CALLS = 16
@@ -42,12 +42,13 @@ def read(source, commit):
     rows = csv.reader(source, strict=True)
     require(next(rows, None) == HEADER.split(","), "unexpected parallel-v1 header")
     first = next(rows, None)
-    require(first and len(first) == 22, "missing first batch")
-    identity, run_id = first[:8], first[8]
-    schema, revision, digest, model, cpus, bits, kernel, governors = identity
+    require(first and len(first) == 23, "missing first batch")
+    identity, run_id = first[:9], first[9]
+    schema, revision, digest, model, cpus, bits, kernel, governors, driver = identity
     require(schema == "parallel-v1" and revision == commit and re.fullmatch("[a-f0-9]{64}", digest),
             "unexpected schema, commit or kit manifest")
     require(model == "spacemit-x100" and bits == "256", "not a VLEN=256 X100 run")
+    require(re.fullmatch("[a-f0-9]{64}", driver), "bad driver digest")
     ids = cpus.split("|")
     require(all(re.fullmatch(r"0|[1-9][0-9]{0,3}", x) for x in ids), "invalid CPU number")
     numbers = list(map(int, ids))
@@ -60,7 +61,7 @@ def read(source, commit):
     for index, (blocks, r, pos, p) in enumerate(plan(len(ids)), start=2):
         row = first if index == 2 else next(rows, None)
         fixed = (17, blocks, blocks * 96, 128, 96, 2, 3, r, pos, p, CALLS)
-        require(row and len(row) == 22 and row[:-2] == identity + [run_id] + list(map(str, fixed)),
+        require(row and len(row) == 23 and row[:-2] == identity + [run_id] + list(map(str, fixed)),
                 f"missing or mismatched batch, identity or order at line {index}")
         require(positive(row[-2]), f"invalid elapsed_ns at line {index}")
         elapsed = int(row[-2])
@@ -112,7 +113,7 @@ def self_test():
     check = TestCase()
     commit = "a" * 40
     identity = ["parallel-v1", commit, "b" * 64, "spacemit-x100", "0|2|3|5|6|7|8|9",
-                "256", "6.18.0", "|".join(["test"] * 8)]
+                "256", "6.18.0", "|".join(["test"] * 8), "c" * 64]
     run_id = "1700000000000000001-432"
     rows = [HEADER.split(",")]
     for blocks in (16, 64):
@@ -144,13 +145,13 @@ def self_test():
     check.assertRaises(ValueError, parse, rows[:-1])
     check.assertRaises(ValueError, parse, rows + rows[-1:])
     check.assertRaises(ValueError, parse, rows[:1] + rows[2:3] + rows[1:2] + rows[3:])
-    for column, value in enumerate(["parallel-v2", "f"*40, "no", "qemu", "0|2|2", "512", "", "test",
+    for column, value in enumerate(["parallel-v2", "f"*40, "no", "qemu", "0|2|2", "512", "", "test", "d"*64,
                                     "0", "18", "0", "12", "129", "1", "0", "4", "1", "0", "0", "9", "0", "99999"]):
         bad = rows[-1].copy()
         bad[column] = value
         check.assertRaises(ValueError, parse, rows[:-1] + [bad])
-    for column, value in [(4, "0|0|3|5|6|7|8|9"), (7, "test"), (8, "1"), (20, str(2**63)),
-                          (21, "0"), (21, "100|100"), (21, "5000")]:
+    for column, value in [(4, "0|0|3|5|6|7|8|9"), (7, "test"), (8, "xyz"), (9, "1"), (21, str(2**63)),
+                          (22, "0"), (22, "100|100"), (22, "5000")]:
         bad = rows[1].copy()
         bad[column] = value
         check.assertRaises(ValueError, parse, rows[:1] + [bad] + rows[2:])
@@ -158,11 +159,13 @@ def self_test():
     def change(table, column, transform):
         return [table[0]] + [r[:column] + [transform(r[column])] + r[column+1:] for r in table[1:]]
 
-    copy = change(rows, 8, lambda _: "1700000000000000002-433")
+    copy = change(rows, 9, lambda _: "1700000000000000002-433")
     check.assertRaises(ValueError, lambda: list(summarize([run, parse(copy)])))
-    twice = change(copy, 20, lambda t: str(2 * int(t)))
+    twice = change(copy, 21, lambda t: str(2 * int(t)))
     mismatch = change(twice, 6, lambda _: "other")
     check.assertRaises(ValueError, lambda: list(summarize([run, parse(mismatch)])))
+    other_driver = change(twice, 8, lambda _: "d" * 64)
+    check.assertRaises(ValueError, lambda: list(summarize([run, parse(other_driver)])))
     results = list(summarize([run, parse(twice)]))
     check.assertEqual(results[5][5:9], (75, 25, 4, 0))
     print("PASS: parallel-v1 identity, ordering, paired statistics and malformed records")
@@ -173,11 +176,12 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--commit", help="full lowercase Git SHA")
     parser.add_argument("--kit-sha256", help="expected X100-SHA256SUMS digest")
+    parser.add_argument("--driver-sha256", help="expected driver-inputs.txt digest")
     parser.add_argument("--cpus", help="expected ascending Linux CPU IDs separated by commas")
     parser.add_argument("files", nargs="*", type=Path)
     args = parser.parse_args()
     if args.self_test:
-        if args.files or args.commit or args.kit_sha256 or args.cpus:
+        if args.files or args.commit or args.kit_sha256 or args.driver_sha256 or args.cpus:
             parser.error("--self-test does not accept board records")
         self_test()
         return
@@ -190,6 +194,7 @@ def main():
             with path.open(encoding="ascii", newline="") as source:
                 run = read(source, args.commit)
                 require(args.kit_sha256 is None or run[0][2] == args.kit_sha256, "wrong kit digest")
+                require(args.driver_sha256 is None or run[0][8] == args.driver_sha256, "wrong driver digest")
                 require(args.cpus is None or run[0][4].replace("|", ",") == args.cpus, "wrong CPU list")
                 runs.append(run)
         rows = list(summarize(runs))

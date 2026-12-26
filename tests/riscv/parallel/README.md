@@ -123,6 +123,11 @@ two consecutive invocations, uneven partitions, an excluded CPU when
 available, a small-job fallback, 32 team restarts and two concurrent
 callers with independent data. The fractional tolerance uses a double
 reference and an operation-count bound on the sum of absolute products.
+Each slab also alternates rows with a cancellation sequence at the
+beginning or end of K. Adding 1 to 2^24 in FP32 rounds back to 2^24
+under round-to-nearest-even. Subtracting 2^24 and adding a small
+row-specific integer must give precisely that integer. This test can
+detect reassociation that a well-conditioned input would miss.
 
 Only after verification on an idle physical board collect independent
 processes. Preserve raw logs, exit codes, timestamps, binary and package
@@ -144,13 +149,20 @@ python3 -I report-parallel.py --self-test
 python3 -I report-parallel.py --commit "$SHA" measurements/{1,2,3}.csv
 ~~~
 
-Optionally pass --cpus with a comma-separated ascending list and
---kit-sha256 with the digest of X100-SHA256SUMS. Each parallel-v1 record
+Optionally pass --cpus with a comma-separated ascending list,
+--kit-sha256 with the digest of X100-SHA256SUMS, and --driver-sha256 with
+the digest of driver-inputs.txt. This last manifest binds the driver,
+two kernels and runtime objects, flags, compiler and linker versions.
+Check the final executable hashes in build-info.txt separately against
+the verified package. Each parallel-v1 record
 includes CPU order, kernel release, governors in CPU order, standard kit
-digest, process identity, seed, shape and batch details. The two workloads
+digest, driver digest, process identity, seed, shape and batch details. The two workloads
 use 2 and 8 times max(8, eligible CPUs) slabs. With eight CPUs this gives
 M = 1536 and 6144. The program verifies each timed input before three
 warmups per variant and 24 balanced, rotated rounds of 16 calls per batch.
+Each correctness call, warmup and timing batch starts with a fresh NaN
+output sentinel. The driver checks all output elements after each of
+these units. It excludes the reset and check from elapsed batch time.
 Elapsed wall time includes launch, affinity, preflight, synchronization,
 private descriptors, kernel execution and join. Each worker_ns field is
 the sum of that worker's active callback times across the batch. Sample

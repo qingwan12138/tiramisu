@@ -11,9 +11,10 @@ point. The checked interface defaults to `policy::original`.
 Construct the inputs, output, and a separate seed first. Bind their buffers
 before the following call. In this example the seed is a zero at each output
 cell. A different seed may initialize C from its previous value once, as in
-[the complete external generator](generator.cpp). Keep the user callback
-pure. All candidates, including the baseline, must use the same numerical
-semantics.
+[the complete external generator](generator.cpp). Keep the callback pure
+and treat its indices as opaque symbolic integers. Never branch on their
+names, expression kinds or object identity. All candidates, including the
+baseline, must use the same numerical semantics.
 
 ```cpp
 namespace sch = tiramisu::schedule;
@@ -58,9 +59,13 @@ a partial object or resume a failed code generation on the same graph.
   includes constants, add, subtract, multiply, min and max. One direct
   read of the current output cell carries the recurrence. Other reads are
   bound to unscheduled, dense, two-dimensional inputs. The analyzer checks
-  affine index intervals, intermediate overflow and bounds. It rejects
-  indirect addressing, other writers, predicates and ambiguous definitions.
+  affine index intervals, intermediate overflow and bounds. Only a literal
+  integer factor is accepted for multiplication in a subscript. The planner
+  rejects indirect addressing, invariants, existing scheduling edges, manual
+  data mapping, special calls, predicates and ambiguous definitions.
   Conservative interval bounds can reject some valid affine expressions.
+  An unchanged plan only declines the rewrite. Validate the original
+  program independently, especially after an out-of-bounds diagnostic.
 * The callback contract asserts purity, dense row-major runtime storage and
   disjoint read-only inputs and output. The generator cannot inspect future
   runtime pointers or strides. Pass `cell_contract::unknown` if these facts
@@ -99,11 +104,12 @@ bash tests/riscv/planner/build.sh "$PWD/build/rvv-x100/planner"
 ```
 
 This compiles a standalone ranking test and generator against the install,
-exercises rejected schedules and cache invalidation, then runs a second
-process to consume an offline fixture. It checks the emitted RV64 object,
-links with the scalar runtime, tests capability guards, and executes the
-scaled reduction twice at VLEN 256 and 512 under QEMU. Only a successful run
-renames the staging directory to `verified` and copies the verified static
+exercises rejected schedules, name collisions and cache invalidation, then
+runs a second process to override the static choice with an offline fixture.
+It checks the emitted RV64 object, links with the scalar runtime, tests
+capability guards, and executes the scaled reduction twice and an
+order-sensitive cancellation test at VLEN 256 and 512 under QEMU. Only a
+successful run renames the staging directory to `verified` and copies the verified static
 binary to `board/check_planner`. On a verified X100 core run
 `HL_NUM_THREADS=1 taskset -c "$CPU" ./check_planner`. The fixture contains
 no performance measurements.

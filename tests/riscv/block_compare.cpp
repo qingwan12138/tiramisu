@@ -2,6 +2,7 @@
 #include <HalideBuffer.h>
 #include "riscv_runtime.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,11 @@
 using Halide::Runtime::Buffer;
 using Kernel = int (*)(halide_buffer_t *, halide_buffer_t *, halide_buffer_t *);
 
+#ifdef BLOCK_SELECTION
+// Generated declarations and immutable shape / plan table for select-v1.
+#include "selection.inc"
+namespace {
+#else
 #define VARIANTS(F, S) F(S, plain) F(S, tiled) F(S, unrolled) F(S, r4g2) F(S, r4g4) F(S, r6g2)
 #define DECL(S, V) extern "C" int block_##S##_##V(halide_buffer_t *, halide_buffer_t *, halide_buffer_t *);
 VARIANTS(DECL, square)
@@ -54,6 +60,7 @@ constexpr Shape shapes[] = {
 #undef NAME
 #undef PTR
 #undef VARIANTS
+#endif
 
 void require(bool ok, const char *message) {
     if (!ok) {
@@ -106,6 +113,33 @@ struct Case {
             std::exit(1);
         }
     }
+#ifdef BLOCK_SELECTION
+    void verify_order() {
+        // (2^24 + 1) - 2^24 rounds to zero. Reversing the reduction or
+        // combining the two large terms first can yield one instead.
+        require(s.k >= 3, "order fixture");
+        b.fill(1.f);
+        for (int base : {0, s.k - 3}) {
+            a.fill(0.f);
+            for (int i = 0; i < s.m; ++i) {
+                a(base, i) = 16777216.f;
+                a(base + 1, i) = 1.f;
+                a(base + 2, i) = -16777216.f;
+            }
+            for (int v = 0; v < variants; ++v) {
+                c.fill(1.f);
+                run(v);
+                for (int i = 0; i < s.m; ++i)
+                    for (int j = 0; j < s.n; ++j)
+                        if (c(j, i) != 0.f) {
+                            std::fprintf(stderr, "FAIL K order block_%s_%s offset=%d [%d,%d]\n",
+                                         s.name, names[v], base, i, j);
+                            std::exit(1);
+                        }
+            }
+        }
+    }
+#endif
     void verify() {
         std::vector<double> ref(s.m * s.n), bounds(s.m * s.n);
         // For the exact inputs all partial numerators fit in 96*41*44 < 2^24.
@@ -128,6 +162,9 @@ struct Case {
 #endif
             c.fill(std::numeric_limits<float>::quiet_NaN());
             for (int pass = 1; pass <= 2; ++pass) {
+#ifdef BLOCK_SELECTION
+                if (pass == 2) c.fill(std::numeric_limits<float>::quiet_NaN());
+#endif
                 run(v);
                 for (int i = 0; i < s.m; ++i) for (int j = 0; j < s.n; ++j) {
                     const int q = i*s.n + j;
@@ -160,16 +197,25 @@ bool eligible(int cpu) {
     return false;
 }
 
-// A balanced Latin square. In six rounds each ordered pair occurs once
+// A balanced Latin square. In a full cycle each ordered pair occurs once
 // in consecutive positions and each kernel visits each position once.
 constexpr int rounds = 24, calls = 16;
 int order(int r, int p) {
+#ifdef BLOCK_SELECTION
+    constexpr int offsets[] = {0, 1, 7, 2, 6, 3, 5, 4};
+#else
     constexpr int offsets[] = {0, 1, 5, 2, 4, 3};
+#endif
+    static_assert(sizeof(offsets) / sizeof(int) == variants && rounds % variants == 0);
     return (r + offsets[p]) % variants;
 }
 
 int measure(int cpu) {
     using Clock = std::chrono::steady_clock;
+#ifdef BLOCK_SELECTION
+    const auto run_id = std::to_string(getpid()) + "-" +
+        std::to_string(Clock::now().time_since_epoch().count());
+#endif
     constexpr int count = sizeof(shapes) / sizeof(shapes[0]);
     long long elapsed[count][rounds][variants]{};
     struct utsname uts;
@@ -182,24 +228,45 @@ int measure(int cpu) {
         Buffer<float> a(s.k, s.m), b(s.n, s.k), c(s.n, s.m);
         Case test(s, a.data(), b.data(), c.data(), false);
         test.verify();
+#ifdef BLOCK_SELECTION
+        // Each verification pass matched the exact dyadic oracle. Keep it
+        // separate from the output shared by the measured calls.
+        std::vector<float> reference(c.data(), c.data() + s.m * s.n);
+#endif
         for (int v = 0; v < variants; ++v)
             for (int warmup = 0; warmup < 3; ++warmup) test.run(v);
         for (int r = 0; r < rounds; ++r) for (int p = 0; p < variants; ++p) {
             const int v = order(r, p);
+#ifdef BLOCK_SELECTION
+            c.fill(std::numeric_limits<float>::quiet_NaN());
+#endif
             const auto start = Clock::now();
             for (int j = 0; j < calls; ++j) test.run(v);
             elapsed[i][r][p] = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 Clock::now() - start).count();
             require(pinned_cpu() == cpu && elapsed[i][r][p] > 0, "affinity or elapsed time");
+#ifdef BLOCK_SELECTION
+            require(std::equal(reference.begin(), reference.end(), c.data()), "batch result");
+#endif
         }
     }
     if (!eligible(cpu)) return 77;
+#ifdef BLOCK_SELECTION
+    std::puts("schema,commit,plans,run,cpu,vlen_bits,kernel,governor,shape,m,n,k,choice,round,position,variant,calls,elapsed_ns");
+#else
     std::puts("schema,commit,cpu,vlen_bits,kernel,governor,shape,m,n,k,round,position,variant,calls,elapsed_ns");
+#endif
     for (int i = 0; i < count; ++i) {
         const Shape &s = shapes[i];
         for (int r = 0; r < rounds; ++r) for (int p = 0; p < variants; ++p)
+#ifdef BLOCK_SELECTION
+            std::printf("select-v1,%s,%s,%s,%d,256,%s,%s,%s,%d,%d,%d,%s,%d,%d,%s,%d,%lld\n",
+                        BLOCK_COMMIT, plans_digest, run_id.c_str(), cpu, uts.release,
+                        governor.c_str(), s.name, s.m, s.n, s.k, s.choice,
+#else
             std::printf("block-v1,%s,%d,256,%s,%s,%s,%d,%d,%d,%d,%d,%s,%d,%lld\n",
                         BLOCK_COMMIT, cpu, uts.release, governor.c_str(), s.name, s.m, s.n, s.k,
+#endif
                         r+1, p+1, names[order(r,p)], calls, elapsed[i][r][p]);
     }
     return std::fflush(stdout) || std::ferror(stdout) ? 1 : 0;
@@ -223,6 +290,10 @@ int main(int argc, char **argv) {
                  BLOCK_COMMIT, cpu, timing ? "measure" : "verify");
 #endif
     for (const auto &s : shapes) {
+#ifdef BLOCK_SELECTION
+        Buffer<float> x(s.k, s.m), y(s.n, s.k), z(s.n, s.m);
+        Case(s, x.data(), y.data(), z.data(), false).verify_order();
+#endif
         for (bool end : {false, true}) for (bool frac : {false, true}) {
             Guard a(s.m*s.k, end), b(s.k*s.n, end), c(s.m*s.n, end);
             Case test(s, a.data, b.data, c.data, frac);
@@ -233,7 +304,12 @@ int main(int argc, char **argv) {
         for (const auto name : names)
             std::fprintf(stderr, "PASS block_%s_%s exact+fractional start+end two passes\n", s.name, name);
     }
+#ifdef BLOCK_SELECTION
+    std::fprintf(stderr, "PASS: %zu AOT selections plans=%s\n",
+                 variants * sizeof(shapes) / sizeof(shapes[0]), plans_digest);
+#else
     std::fputs("PASS: 36 AOT kernels\n", stderr);
+#endif
 #ifndef BLOCK_VERIFY_ONLY
     if (!eligible(cpu)) return 77;
     if (timing) return measure(cpu);
