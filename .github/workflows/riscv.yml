@@ -7,7 +7,7 @@ on:
       - '3rdParty/**'
       - 'include/**'
       - 'src/**'
-      - 'tests/riscv/**'
+      - 'tests/**'
       - 'utils/rvv/**'
       - 'CMakeLists.txt'
       - 'configure.cmake'
@@ -32,7 +32,7 @@ jobs:
     name: ${{ matrix.profile }} / LLVM ${{ matrix.llvm }}
     runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
-    timeout-minutes: 60
+    timeout-minutes: 100
     env:
       DEBIAN_FRONTEND: noninteractive
       JOBS: 3
@@ -112,6 +112,20 @@ jobs:
           path: build/riscv/rv64gc-lp64d.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+      - name: Build and validate installed CPU applications
+        if: matrix.profile == 'x100'
+        shell: bash
+        run: bash tests/riscv/extensions.sh legacy
+      - name: Save versioned CPU kits and diagnostic logs
+        if: always() && matrix.profile == 'x100'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cpu-applications
+          path: build/rvv-x100/apps-ready/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
 
   ssh-kit:
     name: Check transfer over isolated OpenSSH pipes
