@@ -23,7 +23,8 @@ for isa in scalar rvv; do
         grep -Fq "<$name>:" "$name.asm"
         if [[ $isa == rvv ]]; then
             grep -Eq 'Tag_RISCV_arch: .*_v1p0_.*zvl256b' "$name.elf"
-            grep -Eq 'vfm(acc|add)\.v[fv]|vfmul\.v[fv]' "$name.asm"
+            grep -Eq 'vsetivli[[:space:]]+zero, *8, *e32, *m1,' "$name.asm"
+            grep -Eq 'vfm(acc|add)\.v[fv]' "$name.asm"
             grep -Eq 'vse32\.v' "$name.asm"
         elif grep -Eq '_v[0-9]|_zve|_zvl' "$name.elf" || grep -Eq '[[:space:]]v[a-z]+' "$name.asm"; then
             echo "Unexpected vector code in the scalar baseline $name" >&2

@@ -111,9 +111,14 @@ void two_mm(const std::string &name, const Halide::Target &target) {
 // Paired variants share bounds, initialization, layout and reduction order.
 // Every invocation starts from zero so a timing batch can reuse its buffers.
 bool comparison_gemm(const std::string &name, const Halide::Target &x100) {
-    const bool rvv = name == "gemm_plain_rvv" || name == "gemm_tiled_rvv" || name == "gemm_unrolled_rvv";
-    if (!rvv && name != "gemm_plain_scalar" && name != "gemm_tiled_scalar" && name != "gemm_unrolled_scalar")
+    const auto split = name.rfind('_');
+    if (split == std::string::npos) return false;
+    const auto schedule = name.substr(0, split);
+    const auto isa = name.substr(split + 1);
+    if (schedule != "gemm_plain" && schedule != "gemm_tiled" && schedule != "gemm_unrolled")
         return false;
+    if (isa != "scalar" && isa != "rvv") return false;
+    const bool rvv = isa == "rvv";
     const auto target = rvv ? x100 : Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64);
     namespace shape = x100_test;
     var i("i", 0, shape::rows), j("j", 0, shape::cols), k("k", 0, shape::inner);
@@ -122,12 +127,12 @@ bool comparison_gemm(const std::string &name, const Halide::Target &x100) {
     computation update("update", {i, j, k}, zero(i, j) + a(i, k) * b(k, j));
     update.interchange(j, k);
     var io("io"), ko("ko"), ii("ii"), ki("ki");
-    if (name.find("gemm_plain_") != 0)
+    if (schedule != "gemm_plain")
         update.tile(i, k, shape::tile_rows, shape::tile_depth, io, ko, ii, ki);
     if (update.vectorize(j, target) != rvv) {
         ERROR("Unexpected vectorization decision for " << name, true);
     }
-    if (name.find("gemm_unrolled_") == 0)
+    if (schedule == "gemm_unrolled")
         update.tag_unroll_level(ki);
     zero.then(update, computation::root);
 

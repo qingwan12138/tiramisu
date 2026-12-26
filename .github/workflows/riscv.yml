@@ -48,7 +48,7 @@ jobs:
           apt-get install -y --no-install-recommends ca-certificates git file build-essential cmake ninja-build \
             clang-$LLVM_VERSION libclang-$LLVM_VERSION-dev llvm-$LLVM_VERSION-dev patch \
             libpng-dev libjpeg-dev libzstd-dev libffi-dev libtinfo-dev libxml2-dev \
-            g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user zstd
+            g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user zstd python3
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -107,6 +107,9 @@ jobs:
       - name: Package, extract and relink the X100 board tests
         if: matrix.profile == 'x100'
         run: bash tests/riscv/package-x100.sh build/rvv-x100/prefix build/tests/riscv/x100
+      - name: Exercise the launcher and offline report checker with a simulated CPU list
+        if: matrix.profile == 'x100'
+        run: bash tests/riscv/test-x100-launcher.sh build/rvv-x100/x100-rvv1p0-vlen256.tar.gz
       - name: Save X100 kernels, instruction evidence and correctness executable
         if: matrix.profile == 'x100'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

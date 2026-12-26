@@ -10,7 +10,8 @@ The Tiramisu compiler is based on the polyhedral model thus it can express a lar
 For CPU cross-compilation from x86-64 Linux to RV64GC Linux, see the
 [RISC-V AOT guide](tests/riscv/README.md). It covers the explicit C++ target,
 isolated build, QEMU checks and standalone board test. For standard RVV 1.0
-vector code on SpacemiT K3, see the [X100 guide](tests/riscv/X100.md).
+vector code on SpacemiT K3, see the [X100 guide](tests/riscv/X100.md)
+and the [中文接手与板端验收说明](tests/riscv/HANDOFF.zh-CN.md).
 
 ### Example
 

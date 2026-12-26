@@ -23,6 +23,7 @@ ${CMAKE_SOURCE_DIR}/include/tiramisu/expr.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/externs.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/macros.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/mpi_comm.h
+${CMAKE_SOURCE_DIR}/include/tiramisu/riscv_runtime.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/type.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/utils.h
 ${CMAKE_SOURCE_DIR}/include/tiramisu/tiramisu.h

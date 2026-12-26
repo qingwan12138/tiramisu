@@ -18,14 +18,14 @@ archive="$prefix/../x100-rvv1p0-vlen256.tar.gz"
     riscv64-linux-gnu-readelf -hA "$out/check_rvv" "$out/x100_compare"
 } > "$out/build-info.txt"
 cp tests/riscv/{rvv_runner.cpp,rvv_sizes.h,x100_compare.cpp,x100_cases.h,run-x100.sh,X100.md} \
-    include/tiramisu/riscv_runtime.h LICENSE "$out/"
+    tests/riscv/{report-x100.py,HANDOFF.zh-CN.md} include/tiramisu/riscv_runtime.h LICENSE "$out/"
 cp "$prefix"/include/{HalideRuntime.h,HalideBuffer.h} "$out/"
 cp "$prefix/share/doc/Halide/LICENSE.txt" "$out/Halide-LICENSE.txt"
 cd "$out"
 chmod +x run-x100.sh
 files=(check_rvv run-x100.sh build-info.txt rvv_runner.cpp rvv_sizes.h riscv_runtime.h HalideBuffer.h HalideRuntime.h
        LICENSE Halide-LICENSE.txt X100.md 256.log 512.log x100_compare x100_cases.h x100_compare.cpp
-       compare-{0,128,256,512}.log)
+       compare-{0,128,256,512}.log report-x100.py HANDOFF.zh-CN.md)
 objects=()
 for kernel in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
     files+=("$kernel".{o,o.h,asm,elf,trace})
