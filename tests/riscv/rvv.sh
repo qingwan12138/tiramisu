@@ -9,6 +9,22 @@ cd "$3"
 qemu=${QEMU_RISCV64:-qemu-riscv64}
 cxx=${RISCV_CXX:-riscv64-linux-gnu-g++}
 objdump=${LLVM_OBJDUMP:-llvm-objdump-14}
+# Prevent a caller's LLVM options from silently disabling fixed vector lowering.
+(
+    ulimit -c 0
+    mkdir -p reject
+    cd reject
+    for flag in -riscv-v-vector-bits-min=128 -riscv-v-fixed-length-vector-elen-max=16; do
+        rm -f rvv_add_i32.o
+        if HL_LLVM_ARGS="$flag" "$generator" rvv_add_i32 > reject.log 2>&1; then
+            echo "Unexpectedly accepted conflicting $flag" >&2
+            exit 1
+        fi
+        grep -F 'Remove conflicting HL_LLVM_ARGS' reject.log
+        test ! -e rvv_add_i32.o
+    done
+)
+
 objects=()
 for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
     echo "Generating $name"
@@ -52,7 +68,11 @@ done
 check_vector_code() {
     local name=$1 file=$2 bits=32
     [[ $name != rvv_2mm_f64 ]] || bits=64
-    grep -Eq 'vset(i)?vli' "$file" &&
+    local lanes=$((256 / bits))
+    # LLVM can set VL while loading an index vector, then switch to the
+    # element type with vsetvli zero,zero (same VLMAX, keeping VL).
+    grep -Eq "vsetivli[[:space:]]+zero,[[:space:]]*$lanes," "$file" &&
+    grep -Eq "vseti?vli.*e$bits,[[:space:]]*m1," "$file" &&
     grep -Eq "vle$bits\\.v" "$file" &&
     grep -Eq "vse$bits\\.v" "$file" || return 1
     if [[ $name == rvv_add_i32 ]]; then
@@ -72,7 +92,7 @@ for name in rvv_add_i32 rvv_gemm_f32 rvv_2mm_f64; do
     grep -E '[[:space:]]v[a-z]+' "$name.trace" | head -n 16 || true
     for file in "$name.asm" "$name.trace"; do
         if ! check_vector_code "$name" "$file"; then
-            echo "Missing expected RVV arithmetic or memory operations in $file" >&2
+            echo "Missing expected RVV width, arithmetic or memory operations in $file" >&2
             head -n 120 "$file" >&2
             exit 1
         fi

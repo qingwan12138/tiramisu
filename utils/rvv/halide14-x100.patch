@@ -19,12 +19,13 @@
          if (is_integer && (has_feature(Halide::Target::AVX512_Skylake) ||
 --- a/src/CodeGen_LLVM.cpp
 +++ b/src/CodeGen_LLVM.cpp
-@@ -268,3 +268,12 @@
+@@ -268,3 +268,13 @@
          std::string args = get_env_variable("HL_LLVM_ARGS");
 +        // LLVM 14 needs an explicit minimum to lower fixed vectors to RVV.
 +        // Limit this option to the dedicated X100 generator process. LLVM
 +        // still requires +v on the individual module before using RVV.
-+        user_assert(args.find("riscv-v-vector-bits-") == std::string::npos)
++        user_assert(args.find("riscv-v-vector-bits-") == std::string::npos &&
++                    args.find("riscv-v-fixed-length-vector-") == std::string::npos)
 +            << "The X100 toolchain manages RVV vector length. Remove conflicting HL_LLVM_ARGS.\n";
 +        if (!args.empty()) {
 +            args += " ";

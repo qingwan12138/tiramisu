@@ -4,7 +4,8 @@ Tiramisu and Halide run on an x86-64 Linux host. LLVM emits RV64GC objects
 using the LP64D ABI. A RISC-V linker combines them with a small C++ harness.
 The resulting executable runs without the host compiler libraries. These
 single-threaded tests target the scalar baseline for SpacemiT K3 X100.
-They do not use RVV, vendor instructions, JIT execution or board timing.
+The baseline uses LLVM 13. See the [X100 guide](X100.md) for the separate
+LLVM 14 build, RVV 1.0 tests and vector board package.
 
 ## Try the board package
 
