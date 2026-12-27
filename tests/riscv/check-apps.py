@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check an application tar.xz against a trusted CI digest and source revision."""
 import argparse
+import csv
 from hashlib import sha256
 from lzma import LZMAError
 from pathlib import Path
 import re
+import runpy
 import struct
 import tarfile
 
@@ -157,6 +159,13 @@ def check_parallel(commit, hashes, files):
     embedded(files, "parallel/parallel_gemm", commit, inputs[1].split()[1], hashes["parallel/driver-inputs.txt"])
 
 
+def dynamic_profiles(data):
+    # Use only the reporter from this trusted checkout. The input archive
+    # provides data, never the validation program.
+    reporter = Path(__file__).resolve().parent / "dispatch" / "report-dynamic.py"
+    return runpy.run_path(str(reporter))["check_profiles"](data.decode("ascii"))
+
+
 def check_metadata(commit, modules, evidence, hashes, files):
     header = files["build-info.txt"].decode("utf8").splitlines()
     require(header[0] == "Tiramisu " + commit, "wrong revision")
@@ -195,8 +204,8 @@ def check_metadata(commit, modules, evidence, hashes, files):
             expected.update(f"dynamic_{op}_{variant}.o" for op in ("product","scaled","distance")
                             for variant in ("scalar","r4g2","r4g4","r6g2"))
             require(objects.keys() == expected, "incomplete dynamic kernels")
-            require(len(files["dispatch/profiles.csv"].splitlines()) == 91 and
-                    objects["profiles.csv"] == hashes["dispatch/profiles.csv"], "wrong dynamic profiles")
+            require(objects["profiles.csv"] == hashes["dispatch/profiles.csv"], "wrong dynamic profiles")
+            dynamic_profiles(files["dispatch/profiles.csv"])
             embedded(files, "dispatch/bench_dynamic", commit, hashes["dispatch/driver-inputs.txt"])
         if "selection" in modules:
             require(hashes["selection/shapes.csv"] == SELECT_SHAPES, "changed selection shapes")
@@ -233,6 +242,8 @@ def self_test():
     for bad in ("../a", "./../a", "dir//a", "/tmp/file", "dir/./a"):
         test.assertRaises(ValueError, normalize, bad)
     test.assertRaises(ValueError, manifest, (b"c" * 64 + b"  ./file\n") * 2)
+    test.assertRaises(ValueError, dynamic_profiles,
+                      b"op,shape,m,n,k,variant,path\n" + b"product,full,48,96,64,scalar,scalar\n" * 90)
 
     head = bytearray(64)
     head[:7] = b"\x7fELF\x02\x01\x01"
@@ -286,7 +297,7 @@ def main():
         parser.error("supply archive, --commit and --digest")
     try:
         check(args.archive, args.commit, args.digest, args.modules or sorted(REQUIRED), args.evidence)
-    except (OSError, EOFError, LZMAError, ValueError, KeyError, IndexError, tarfile.TarError) as exc:
+    except (OSError, EOFError, LZMAError, ValueError, KeyError, IndexError, csv.Error, tarfile.TarError) as exc:
         parser.error(str(exc))
 
 

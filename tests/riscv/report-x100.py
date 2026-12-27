@@ -19,6 +19,8 @@ SHAPES = (("square", 64, 64, 64), ("wide", 96, 128, 96), ("tail", 36, 67, 52))
 SCHEDULES = ("plain", "tiled", "unrolled")
 ISAS = ("scalar", "rvv")
 ROUNDS, CALLS = 24, 16
+SCHEDULE_OK = "PASS: 3 RVV schedules guarded at both ends"
+SCHEDULE_OBJECTS = {"rvv_restored_tag.o", "rvv_fused_ok.o", "rvv_context_ok.o"}
 HEADER = ("shape,m,n,k,kind,schedule,isa,round,position,calls,elapsed_ns,ns_per_call,"
           "median_ns,mad_ns,cpu,vlen_bits")
 
@@ -120,8 +122,11 @@ def statistics(text, cpu):
     return tuple(batches), stats
 
 
-def verify(source, expected_commit=None, expected_manifest=None):
+def verify(source, expected_commit=None, expected_manifest=None, package=None):
     files = read_archive(source)
+    if package is not None:
+        require(hashlib.sha256(files["build-info.txt"].encode()).hexdigest() == package["build-info.txt"],
+                "build-info.txt differs from the supplied kit")
     match = re.fullmatch(r"Tiramisu ([0-9a-f]{40})", files["build-info.txt"].partition("\n")[0])
     require(match, "invalid build-info.txt commit")
     commit = match.group(1)
@@ -148,10 +153,19 @@ def verify(source, expected_commit=None, expected_manifest=None):
         "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels",
                       "PASS: 3 RVV integer widths", "PASS: application selected rvv",
                       "PASS: five-point stencil", "Edge VLEN=256",
-                      "PASS: 6 RVV lengths guarded at both ends",
-                      "PASS: 3 RVV schedules guarded at both ends"],
+                      "PASS: 6 RVV lengths guarded at both ends"],
         "compare.log": ["VLEN=256", "PASS: 18 GEMM variants"],
     }
+    # Accept archived kits predating the additional guarded schedules.
+    # With a trusted manifest the object set determines the requirement,
+    # even if a log or a metadata field is missing.
+    declared = info.get("EDGE_SCHEDULES")
+    require(declared in (None, "3"), "unsupported edge schedule count")
+    guarded = declared == "3" or SCHEDULE_OK in files["check.log"].splitlines()
+    if package is not None:
+        require(guarded == SCHEDULE_OBJECTS.issubset(package), "wrong schedule checks for supplied kit")
+    if guarded:
+        expected["check.log"].append(SCHEDULE_OK)
     for name, success in expected.items():
         status = [line for line in files[name].splitlines()
                   if line.startswith(("VLEN=", "Integer VLEN=", "Edge VLEN=", "PASS:", "FAIL", "SKIP"))]
@@ -212,6 +226,20 @@ def manifest_digest(source):
     return digest.hexdigest()
 
 
+def kit_manifest(source):
+    raw = source.read(LIMIT + 1)
+    require(len(raw) <= LIMIT, "oversized build manifest")
+    files = {}
+    for line in raw.decode("ascii").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.+-]+)", line)
+        require(match and match[2] not in files, "invalid or duplicate build manifest entry")
+        files[match[2]] = match[1]
+    require("build-info.txt" in files and "check_edges" in files, "incomplete build manifest")
+    require(SCHEDULE_OBJECTS.intersection(files) in (set(), SCHEDULE_OBJECTS),
+            "incomplete guarded schedule set")
+    return manifest_digest(io.BytesIO(raw)), files
+
+
 def self_test():
     from unittest import TestCase
 
@@ -222,7 +250,7 @@ def self_test():
     check.assertEqual(manifest_digest(io.BytesIO(manifest)), digest)
     files = {
         "build-info.txt": f"Tiramisu {commit}\nHalide test fixture\n",
-        "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\n"
+        "report.txt": ("MODEL=spacemit,x100\nCPU=5\nKERNEL=test\nMODE=verify\nEDGE_SCHEDULES=3\n"
                        f"MANIFEST_SHA256={digest}\n"),
         "check.log": ("VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n"
                       "PASS: application selected rvv\nPASS: five-point stencil\n"
@@ -248,6 +276,24 @@ def self_test():
 
     untimed = verify(pack(), commit.upper(), digest)
     check.assertFalse(untimed.stats)
+    base = checksums({"build-info.txt": files["build-info.txt"].encode(), "check_edges": b"driver"})
+    extra = checksums({name: b"obj" for name in SCHEDULE_OBJECTS})
+    def kit(rows):
+        return kit_manifest(io.BytesIO(("\n".join(rows) + "\n").encode()))
+    check.assertRaises(ValueError, kit, base + extra[:1])
+    check.assertRaises(ValueError, kit, base * 2)
+    old_digest, old_kit = kit(base)
+    new_digest, new_kit = kit(base + extra)
+    old_report = files["report.txt"].replace("EDGE_SCHEDULES=3\n", "")
+    old_check = files["check.log"].replace(SCHEDULE_OK + "\n", "")
+    verify(pack(**{"check.log": old_check, "report.txt": old_report.replace(digest, old_digest)}),
+           commit, old_digest, old_kit)
+    verify(pack(**{"report.txt": files["report.txt"].replace(digest, new_digest)}), commit, new_digest, new_kit)
+    check.assertRaises(ValueError, verify,
+                       pack(**{"check.log": old_check, "report.txt": old_report.replace(digest, new_digest)}),
+                       commit, new_digest, new_kit)
+    check.assertRaises(ValueError, verify, pack(**{"build-info.txt": files["build-info.txt"] + "changed\n",
+                       "report.txt": files["report.txt"].replace(digest, new_digest)}), commit, new_digest, new_kit)
     check.assertRaises(ValueError, verify, pack(), "b" * 40)
     wrong = manifest_digest(io.BytesIO(manifest.rstrip()))
     check.assertRaises(ValueError, verify, pack(), commit, wrong)
@@ -337,14 +383,14 @@ def main():
     if args.commit is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", args.commit):
         parser.error("--commit requires 40 hexadecimal digits")
     try:
-        digest = None
+        digest = package = None
         if args.manifest is not None:
             with open(args.manifest, "rb") as source:
-                digest = manifest_digest(source)
+                digest, package = kit_manifest(source)
         runs = []
         for path in args.archives:
             with open(path, "rb") as source:
-                run = verify(source, args.commit, digest)
+                run = verify(source, args.commit, digest, package)
             require(args.cpu is None or run.metadata["CPU"] == args.cpu, "requested CPU mismatch")
             require(args.mode is None or run.metadata["MODE"] == args.mode, "requested mode mismatch")
             runs.append(run)

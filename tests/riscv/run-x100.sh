@@ -129,6 +129,7 @@ timestamp=$(date -u +%FT%TZ)
     echo "CPU=$cpu"
     echo "KERNEL=$kernel"
     echo "MODE=$mode"
+    echo "EDGE_SCHEDULES=3"
     echo "UTC=$timestamp"
     echo "MANIFEST_SHA256=${manifest%% *}"
     if [[ -r "$dir/cpufreq/scaling_governor" ]]; then

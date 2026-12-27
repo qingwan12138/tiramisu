@@ -54,6 +54,15 @@ bash tests/riscv/block-aot.sh
 bash tests/riscv/extensions.sh planner matrix dispatch parallel selection legacy
 ~~~
 
+On a disposable non-root Linux host with OpenSSH client and server
+installed, run the pipe transport test separately. It uses a simulated
+inventory and temporary identities, with no network listener. Leave
+`RUNNER_TEMP` unset to use a private directory under the user's home.
+
+~~~bash
+bash tests/riscv/test-k3-kit.sh build/rvv-x100/ready --openssh
+~~~
+
 Both jobs check the pinned Halide gitlink
 `07dddb7309647145344deceac65069448f515138` and archive the corresponding
 `3rdParty/isl` tree. The X100 job applies
@@ -168,6 +177,8 @@ the ZIP hash. The block archive has a separate sidecar and manifest.
 The `cpu-applications` artifact has `board.tar.xz` and `evidence.tar.xz`,
 each with its own digest. Use the matching checkout's Python 3.9+
 checker and the two distinct trusted SHA-256 values.
+Keep the matching checkout's `dispatch/report-dynamic.py` next to the
+checker in its original subdirectory for the dynamic path checks.
 
 ~~~bash
 python3 -I tests/riscv/check-apps.py "$APPS/evidence.tar.xz" \

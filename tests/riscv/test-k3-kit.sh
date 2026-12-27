@@ -5,7 +5,14 @@ set -euo pipefail
 kit=$(realpath "$1")
 src=$(cd "$(dirname "$0")" && pwd)
 commit=$(git rev-parse HEAD)
-cd "$(mktemp -d "${RUNNER_TEMP:-/tmp}/k3-transport-XXXXXXXX")"
+# OpenSSH checks the parents of the one-use authorized key. Outside a
+# hosted runner use a private home directory instead of shared /tmp.
+parent=${RUNNER_TEMP:-/tmp}
+if [[ ${2:-} == --openssh && -z ${RUNNER_TEMP:-} ]]; then parent=$HOME; fi
+parent=$(realpath "$parent")
+work=$(mktemp -d "$parent/k3-transport-XXXXXXXX")
+trap 'if [[ $work == "$parent"/k3-transport-???????? && -d $work && ! -L $work ]]; then rm -rf -- "$work"; fi' EXIT
+cd "$work"
 mkdir bin board 'kit with spaces'
 cp "$kit"/* 'kit with spaces/'
 cat > bin/session <<'STUB'
