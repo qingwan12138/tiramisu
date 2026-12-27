@@ -2,6 +2,7 @@
 """Validate select-v1 measurements. Keep the first three fastest-old decisions fixed."""
 import argparse
 import csv
+from fractions import Fraction
 from hashlib import sha256
 from io import StringIO
 import json
@@ -103,7 +104,7 @@ def parse(raw, sha, plans, cpu, choices, series=None):
             meta = row[3:8]
         require(row[3:8] == meta, "mixed measurements")
         elapsed.append(int(row[17]))
-        samples.setdefault(row[8], {}).setdefault(row[15], []).append(elapsed[-1] / 16)
+        samples.setdefault(row[8], {}).setdefault(row[15], []).append(Fraction(elapsed[-1], 16))
     require(next(reader, None) is None, "extra rows")
     if series is not None:
         require(tuple(elapsed) not in series, "duplicate elapsed samples")
@@ -127,7 +128,8 @@ def fastest(data):
 
 
 def ratios(group, shape, ref, variant):
-    return [[x / y for x, y in zip(d[shape][ref], d[shape][variant])] for d in group]
+    # Determine strict threshold crossings before rounding for CSV display.
+    return [[Fraction(x) / y for x, y in zip(d[shape][ref], d[shape][variant])] for d in group]
 
 
 def passes(trials):
@@ -151,8 +153,9 @@ def report(data, frozen, choices, run_ids=None):
                     times = aggregate([d[s][variant] for d in group])
                     samples = ratios(group, s, ref, variant)
                     speed = aggregate(samples)
-                    out.writerow([label, *row.values(), choices[s], ref, variant, ref_time,
-                                  *times[:3], *speed, 100 * (1 / speed[0] - 1), int(passes(samples))])
+                    numbers = (ref_time, *times[:3], *speed, 100 * (1 / speed[0] - 1))
+                    out.writerow([label, *row.values(), choices[s], ref, variant,
+                                  *map(float, numbers), int(passes(samples))])
     if run_ids is not None:
         return  # Per-process rows are diagnostics, never the two-stage decision.
     allow = all(passes(ratios(group, s, ref, "automatic"))
@@ -160,17 +163,27 @@ def report(data, frozen, choices, run_ids=None):
     print("Automatic threshold met on every case:", allow, file=sys.stderr)
 
 
+def minimum_end(run_id, samples, previous_end):
+    # The single-threaded producer records the monotonic start in ns.
+    # The timed batches are disjoint. Warm-ups only increase this bound.
+    start = int(run_id.split("-")[1])
+    require(start >= previous_end, "overlapping or out-of-order processes")
+    return start + sum(int(t * 16) for case in samples.values() for batch in case.values() for t in batch)
+
+
 def validate(args):
     require(re.fullmatch("[0-9a-f]{40}", args.commit) and 0 <= args.cpu < 1024, "bad identity")
     digest, choices = load_plans(args.plans or HERE / "plans.csv")
     require(len(args.csv) == (3 if args.freeze else 6), "need three initial or six total runs")
     runs, files, data, env, series = [], [], [], None, set()
+    end = 0
     for path in args.csv:
         raw = read_file(path)
         meta, values = parse(raw, args.commit, digest, args.cpu, choices, series)
         if env is None:
             env = meta[1:]
         require(env == meta[1:] and meta[0] not in runs, "cross-environment or repeated process")
+        end = minimum_end(meta[0], values, end)
         runs.append(meta[0])
         files.append(sha256(raw).hexdigest())
         data.append(values)
@@ -213,6 +226,10 @@ def self_test():
     def run(lines):
         return parse("\n".join(lines).encode(), sha, plans, 0, choices)
     _, sample = run(rows)
+    end = minimum_end("1-1", sample, 0)
+    check.assertEqual(end, 1 + 2112 * 32)
+    check.assertRaises(ValueError, minimum_end, f"2-{end-1}", sample, end)
+    check.assertEqual(minimum_end(f"2-{end}", sample, end), end + 2112 * 32)
     series = set()
     raw = "\n".join(rows).encode()
     parse(raw, sha, plans, 0, choices, series)
@@ -222,6 +239,9 @@ def self_test():
                                        "s", "plain", "v")), (4, 1, 0, 4))
     initial = [{"s": {"plain": [4, 4, 4], "tiled": [1, 5, 5], "unrolled": [6, 2, 6]}}] * 3
     check.assertEqual(fastest(initial), {"s": "plain"})
+    # Median gain is exactly 2/9, equal to twice MAD. The gate is strict.
+    boundary = [{"s": {"plain": [10000, 11000, 12000] * 8, "v": [9000] * 24}}] * 3
+    check.assertFalse(passes(ratios(boundary, "s", "plain", "v")))
     require(len(rows) == 2113 and sample["odd"]["r4g2"] == [2.0] * 24, "wrong sample size")
     require(aggregate([[2, 4, 6], [5, 6, 7], [8, 10, 12]]) == (6, 2, 2, 4), "bad aggregation")
     require(passes([[1.2]]*3) and not passes([[1.2], [0.99], [1.2]]) and

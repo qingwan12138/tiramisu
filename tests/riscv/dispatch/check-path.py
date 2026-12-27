@@ -6,10 +6,10 @@ symbols = {}
 for line in Path("symbols.txt").read_text().splitlines():
     fields = line.split()
     if len(fields) == 4 and fields[2] == "T" and re.fullmatch(
-            r"dynamic_(product|scaled|distance)_(scalar|r4g2|r4g4|r6g2)", fields[3]):
+            r"dynamic_(?:(?:product|scaled|distance)_(?:scalar|r4g2|r4g4|r6g2)|product_r3g2loop)", fields[3]):
         symbols[fields[-1]] = int(fields[0], 16)
-if len(symbols) != 12 or len(set(symbols.values())) != 12:
-    raise ValueError("expected twelve distinct linked functions")
+if len(symbols) != 13 or len(set(symbols.values())) != 13:
+    raise ValueError("expected thirteen distinct linked functions")
 for bits in (0, 128, 256, 512):
     executed = set()
     with Path(f"{bits}.trace").open() as log:

@@ -1,0 +1,87 @@
+@PACKAGE_INIT@
+
+# Verify the exact public headers and library as installed, even if a file
+# was copied from another SDK with an older or identical modification time.
+set(_Tiramisu_manifest "${CMAKE_CURRENT_LIST_DIR}/TiramisuSHA256SUMS")
+set(_Tiramisu_files "")
+if(EXISTS "${_Tiramisu_manifest}")
+  file(STRINGS "${_Tiramisu_manifest}" _Tiramisu_files)
+endif()
+# Consume each canonical relative path once. Counting records would allow
+# a duplicate to hide an omitted header or library.
+set(_Tiramisu_required "@_tiramisu_sdk_headers@;@_tiramisu_sdk_library@")
+foreach(_Tiramisu_entry IN LISTS _Tiramisu_files)
+  string(REGEX MATCH "^([0-9a-f]+)  (.+)$" _Tiramisu_match "${_Tiramisu_entry}")
+  set(_Tiramisu_expected "${CMAKE_MATCH_1}")
+  set(_Tiramisu_file "${CMAKE_MATCH_2}")
+  set(_Tiramisu_actual "")
+  if(_Tiramisu_match AND _Tiramisu_file IN_LIST _Tiramisu_required AND
+     EXISTS "${PACKAGE_PREFIX_DIR}/${_Tiramisu_file}")
+    file(SHA256 "${PACKAGE_PREFIX_DIR}/${_Tiramisu_file}" _Tiramisu_actual)
+    list(REMOVE_ITEM _Tiramisu_required "${_Tiramisu_file}")
+  endif()
+  if(NOT _Tiramisu_match OR NOT _Tiramisu_actual STREQUAL _Tiramisu_expected)
+    set(Tiramisu_FOUND FALSE)
+    set(Tiramisu_NOT_FOUND_MESSAGE
+      "Tiramisu SDK mismatch in ${_Tiramisu_file}. Reinstall headers and library from the same build.")
+    return()
+  endif()
+endforeach()
+if(_Tiramisu_required)
+  set(Tiramisu_FOUND FALSE)
+  set(Tiramisu_NOT_FOUND_MESSAGE "Tiramisu SDK mismatch. Missing or incomplete TiramisuSHA256SUMS.")
+  return()
+endif()
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+set(Tiramisu_FOUND TRUE)
+
+if(NOT TARGET Tiramisu::tiramisu)
+  # A minimal SDK has public headers and shared libraries, without the
+  # compiler's Halide CMake modules. Keep each header/library pair together.
+  function(_tiramisu_dependency name header soname)
+    cmake_path(CONVERT "$ENV{CMAKE_PREFIX_PATH}" TO_CMAKE_PATH_LIST _env_prefixes)
+    set(_prefixes ${CMAKE_PREFIX_PATH} ${_env_prefixes} "${PACKAGE_PREFIX_DIR}")
+    foreach(_prefix IN LISTS _prefixes)
+      get_filename_component(_root "${_prefix}" ABSOLUTE)
+      if(NOT EXISTS "${_root}/include/${header}")
+        continue()
+      endif()
+      foreach(_dir IN ITEMS lib lib64 "lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+        set(_lib "${_root}/${_dir}/${soname}")
+        if(EXISTS "${_lib}")
+          set(_Tiramisu_${name}_include "${_root}/include" PARENT_SCOPE)
+          set(_Tiramisu_${name}_library "${_lib}" PARENT_SCOPE)
+          return()
+        endif()
+      endforeach()
+    endforeach()
+    set(Tiramisu_FOUND FALSE PARENT_SCOPE)
+    set(Tiramisu_NOT_FOUND_MESSAGE
+      "Add the matching ${name} prefix containing include/${header} and ${soname} to CMAKE_PREFIX_PATH."
+      PARENT_SCOPE)
+  endfunction()
+
+  _tiramisu_dependency(Halide Halide.h "@_tiramisu_halide_soname@")
+  if(DEFINED Tiramisu_FOUND AND NOT Tiramisu_FOUND)
+    return()
+  endif()
+  _tiramisu_dependency(ISL isl/map.h "@_tiramisu_isl_soname@")
+  if(DEFINED Tiramisu_FOUND AND NOT Tiramisu_FOUND)
+    return()
+  endif()
+
+  include("${CMAKE_CURRENT_LIST_DIR}/TiramisuTargets.cmake")
+  set_property(TARGET Tiramisu::tiramisu APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+    "${_Tiramisu_Halide_include}" "${_Tiramisu_ISL_include}")
+  # Linux RUNPATH only covers direct dependencies. Keep both libraries on
+  # the generator's NEEDED list, even for callers that never call ISL directly.
+  set_property(TARGET Tiramisu::tiramisu APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+    "-Wl,--push-state,--no-as-needed"
+    "${_Tiramisu_Halide_library}" "${_Tiramisu_ISL_library}"
+    "-Wl,--pop-state" ${CMAKE_DL_LIBS})
+endif()
+
+set(Tiramisu_CPU_FOUND TRUE)
+check_required_components(Tiramisu)

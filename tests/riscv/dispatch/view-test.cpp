@@ -148,12 +148,24 @@ void packing() {
     const std::array<rt::projected_input, 1> dense{{
         {{storage, 256, 0, 8, 32, 32, 1}, axis::row, axis::column}
     }};
+    const rt::linked_dynamic_options custom(rt::dynamic_variants::only({{3,2,false,true}}),options);
     fail_after = 0;
-    const auto error = rt::dispatch_2d({8, 32, 9}, dense, {output, 256, 0, 8, 32, 32, 1},
-                                      options, [&](const auto &, auto, float *) { return ++calls; });
+    const auto once = rt::preselect_dynamic({8,32,9},options);
+    const auto linked_once = rt::preselect_linked_dynamic({8,32,9},custom);
+    int selected = 0;
+    auto count = [&](const auto &, auto, float *) { ++selected; return 0; };
+    const matrix_view compact{output, 256, 0, 8, 32, 32, 1};
+    const auto direct = rt::dispatch_2d({8,32,9}, dense, compact, options, count);
+    const auto prepared = rt::dispatch_2d({8,32,9}, dense, compact, once, count);
+    const auto linked = rt::dispatch_linked_2d({8,32,9},dense,compact,custom,count);
+    const auto linked_prepared = rt::dispatch_linked_2d({8,32,9},dense,compact,linked_once,count);
+    const bool no_allocations = fail_after == 0;
     fail_after = -1;
-    check(error.status == -ENOMEM && !std::strcmp(error.reason, "ranking-allocation") && calls == 2 &&
-          std::equal(expected.begin(), expected.end(), output), "ranking failure touched output");
+    check(no_allocations && !direct.status && !prepared.status && direct.path == prepared.path &&
+          !linked.status && !linked_prepared.status && linked.path==linked_prepared.path &&
+          selected == 4 && std::equal(expected.begin(), expected.end(), output),
+          "cost-only selection allocated, wrote output or missed a callback");
+    std::puts("PASS: direct and prepared dense dispatch require no ranking allocations");
     std::puts("PASS: shared reads, output aliases, gather, scatter, padding and allocation failures");
 }
 

@@ -1637,6 +1637,12 @@ void function::gen_halide_obj(const std::string &obj_file_name, const tiramisu::
   gen_halide_obj(obj_file_name, target.os, target.arch, target.bits, hw_architecture, gen_python = gen_python);
 }
 
+void function::gen_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
+                              bool gen_python) const
+{
+    compile_halide_obj(obj_file_name, target, hardware_architecture_t::arch_cpu, gen_python);
+}
+
 std::string function::get_halide_ir(const std::vector<tiramisu::buffer *> &arguments)
 {
     return get_halide_ir(arguments, Halide::get_host_target());
@@ -1645,7 +1651,9 @@ std::string function::get_halide_ir(const std::vector<tiramisu::buffer *> &argum
 std::string function::get_halide_ir(const std::vector<tiramisu::buffer *> &arguments,
                                     const Halide::Target &t)
 {
+    validate_codegen_target(t);
     prepare_halide_stmt(arguments, false);
+    validate_generated_schedule(t);
     auto s = this->get_halide_stmt();
     std::map<std::string, Halide::Internal::Function> env;
     s = sliding_window(s, env);
@@ -1739,6 +1747,11 @@ void function::gen_isl_ast()
     DEBUG_FCT_NAME(3);
     DEBUG_INDENT(4);
 
+    // This is where ISL captures the access maps and K traversal. Checking
+    // only when lowering the completed AST would allow a later restoration
+    // of the schedule to conceal changes baked into the generated code.
+    validate_ordered_stages();
+
     // Check that time_processor representation has already been computed,
     assert(this->get_trimmed_time_processor_domain() != NULL);
     assert(this->get_aligned_identity_schedules() != NULL);
@@ -1752,6 +1765,36 @@ void function::gen_isl_ast()
     // an expression, different computations that have the same
     // name cannot have different expressions.
     this->rename_computations();
+
+    // A low-level caller may have built the time-space domain separately.
+    // Check its actual points, including static ordering and loop bounds.
+    auto current_domain = [](computation *stage) {
+        if (!stage->get_time_processor_domain() || !stage->get_schedule()) return false;
+        auto *domain = isl_set_copy(stage->get_iteration_domain());
+        if (auto *ctx = stage->get_function()->get_program_context())
+            domain = isl_set_intersect_params(domain, isl_set_params(ctx));
+        auto *expected = isl_set_apply(domain, isl_map_copy(stage->get_schedule()));
+        const bool same = expected &&
+            isl_set_is_equal(expected, stage->get_time_processor_domain()) == isl_bool_true;
+        isl_set_free(expected);
+        return same;
+    };
+    // Individual stage.gen_time_space_domain() calls bypass the function's
+    // root ordering pass. The graph alone cannot prove the cached order.
+    isl_val_ptr previous_root;
+    for (const auto &saved : ordered_stages) {
+        if (!current_domain(saved.stage))
+            ERROR("Ordered time-space domain changed for " << saved.name, true);
+        isl_val_ptr root(isl_map_plain_get_val_if_fixed(saved.stage->get_schedule(), isl_dim_out,
+                         loop_level_into_static_dimension(computation::root_dimension)));
+        if (!root || isl_val_is_int(root.get()) != isl_bool_true ||
+            (previous_root && isl_val_lt(previous_root.get(), root.get()) != isl_bool_true))
+            ERROR("Ordered root order changed for " << saved.name, true);
+        previous_root = std::move(root);
+    }
+    for (auto &tag : vector_dimensions)
+        tag.ast_axis_matches = vector_axis_matches(tag) &&
+                               current_domain(get_computation_by_name(tag.name).front());
 
     if (this->get_program_context() == NULL)
     {
@@ -1811,6 +1854,7 @@ void function::gen_isl_ast()
     DEBUG(3, tiramisu::str_dump("\n"));
 
     this->ast = isl_ast_build_node_from_schedule_map(ast_build, umap);
+    ast_ordered_count = ordered_stages.size();
 
     isl_ast_build_free(ast_build);
 
@@ -2336,6 +2380,99 @@ void tiramisu::function::set_arguments(const std::vector<tiramisu::buffer *> &bu
                      + (is_input ? "input" : "output")));
             buffer->set_argument_type(is_input ? a_input : a_output);
         }
+    }
+}
+
+function::ordered_annotations function::ordered_tags(const std::string &name) const
+{
+    ordered_annotations tags;
+    auto has_tag = [&](const auto &dimensions) {
+        for (const auto &tag : dimensions)
+            if (tag.first == name) return true;
+        return false;
+    };
+    tags.allowed = !has_tag(parallel_dimensions) && !has_tag(distributed_dimensions) &&
+                   !has_tag(gpu_block_dimensions) && !has_tag(gpu_thread_dimensions);
+    for (const auto &tag : vector_dimensions) {
+        if (tag.name != name) continue;
+        if (tag.manual_source || !tag.coordinates) tags.allowed = false;
+        tags.vectors.emplace_back(tag.level, tag.length);
+    }
+    for (const auto &tag : unroll_dimensions)
+        if (std::get<0>(tag) == name)
+            tags.unrolls.emplace_back(std::get<1>(tag), std::get<2>(tag));
+    return tags;
+}
+
+void function::validate_ordered_schedule(const Halide::Target &target) const
+{
+    if (ordered_stages.empty()) return;
+    if (target.to_string() != ordered_stages.front().target)
+        ERROR("Ordered schedule target mismatch. Use the target chosen before scheduling.", true);
+    validate_ordered_stages();
+}
+
+void function::validate_ordered_stages() const
+{
+    if (ordered_stages.empty()) return;
+    // A root edge ensures that the seed completes before any reduction.
+    // Empty adjacency lists can appear during ordinary schedule traversal.
+    auto valid_chain = [&](const auto &graph, bool reverse) {
+        std::size_t edges = 0;
+        for (const auto &entry : graph) edges += entry.second.size();
+        if (edges != ordered_stages.size() - 1) return false;
+        for (std::size_t n = 1; n < ordered_stages.size(); ++n) {
+            auto from = graph.find(ordered_stages[reverse ? n : n - 1].stage);
+            if (from == graph.end()) return false;
+            auto to = from->second.find(ordered_stages[reverse ? n - 1 : n].stage);
+            if (to == from->second.end() || to->second != computation::root_dimension)
+                return false;
+        }
+        return true;
+    };
+    std::size_t scheduled = 0;
+    for (auto *stage : body)
+        if (stage->should_schedule_this_computation()) ++scheduled;
+    if (!global::is_auto_data_mapping_set() || global::get_loop_iterator_data_type() != p_int32 ||
+        use_low_level_scheduling_commands || scheduled != ordered_stages.size() ||
+        starting_computations.size() != 1 || !starting_computations.count(ordered_stages.front().stage) ||
+        !valid_chain(sched_graph, false) || !valid_chain(sched_graph_reversed, true))
+        ERROR("Ordered stage dependencies changed. Preserve the root-ordered update chain.", true);
+
+    for (const auto &saved : ordered_stages) {
+        auto *stage = saved.stage;
+        const auto defs = get_computation_by_name(saved.name);
+        if (defs.size() != 1 || defs.front() != stage || !stage->should_schedule_this_computation() ||
+            stage->is_inline_computation() || stage->has_multiple_definitions() ||
+            stage->get_predicate().is_defined() || stage->is_let_stmt() || stage->is_library_call() ||
+            stage->should_drop_rank_iter() || stage->_is_nonblock_or_async || stage->wait_access_map ||
+            stage->expression_revision != saved.expression_revision)
+            ERROR("Ordered stage changed for " << saved.name, true);
+        for (const auto &binding : saved.bindings) {
+            auto *current = binding.source->get_access_relation();
+            if (!current || isl_map_is_equal(binding.access.get(), current) != isl_bool_true)
+                ERROR("Ordered access changed for " << binding.source->get_name(), true);
+            // Restoring a map after storage_fold does not restore the dense
+            // strides. Check the buffer used by lowering and its extents too.
+            const auto *name = isl_map_get_tuple_name(binding.access.get(), isl_dim_out);
+            const auto at = get_buffers().find(name);
+            const auto *b = at == get_buffers().end() ? nullptr : at->second;
+            // set_arguments can promote an implicit temporary to an argument.
+            if (b != binding.storage || b->get_elements_type() != binding.element ||
+                (binding.role != a_temporary && b->get_argument_type() != binding.role) ||
+                b->get_dim_sizes().size() != binding.dimensions.size())
+                ERROR("Ordered buffer changed for " << name, true);
+            for (std::size_t i = 0; i < binding.dimensions.size(); ++i)
+                if (!binding.dimensions[i].is_equal(b->get_dim_sizes()[i]))
+                    ERROR("Ordered buffer changed for " << name << " at dimension " << i, true);
+        }
+        const auto tags = ordered_tags(saved.name);
+        if (!tags.allowed || tags.vectors != saved.annotations.vectors ||
+            tags.unrolls != saved.annotations.unrolls)
+            ERROR("Ordered annotations changed for " << saved.name, true);
+        const auto current = stage->get_schedule() ? stage->vector_coordinates(saved.last_level) : nullptr;
+        if (!current || isl_map_is_equal(saved.coordinates.get(), current.get()) != isl_bool_true)
+            ERROR("Ordered schedule changed for " << saved.name, true);
     }
 }
 
@@ -2959,8 +3096,10 @@ void function::codegen(const std::vector<tiramisu::buffer *> &arguments, const s
 void function::codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
                        const Halide::Target &target, bool gen_python)
 {
+    // Reject invalid targets before the schedule and statement are transformed.
+    validate_codegen_target(target);
     prepare_halide_stmt(arguments, false);
-    compile_halide_obj(obj_filename, target, hardware_architecture_t::arch_cpu, gen_python);
+    gen_halide_obj(obj_filename, target, gen_python);
 }
 
 /*

@@ -17,8 +17,11 @@ def require(ok, msg):
         raise ValueError(msg)
 
 
-def run(name, shape, mode):
+def run(name, shape, mode, *, candidates=()):
     argv = [str(Path(sys.argv[1]).resolve()), name, *(shape[k] for k in "mnk"), mode, "--checked"]
+    if mode == "search":
+        require(candidates, "empty search")
+        argv.extend(candidates)
     path = Path(name)
     ir = path.with_suffix(".ir")
     with ir.open("w") as out, path.with_suffix(".log").open("w") as err:
@@ -51,13 +54,14 @@ def run(name, shape, mode):
         subprocess.run(["llvm-objdump-14", "-d", "--mattr=+m,+a,+f,+d,+c,+v", "--no-show-raw-insn",
                         "--section=.text." + name, obj], check=True, stdout=asm)
     choice, reason, version, lanes, rows, groups = mode, "control", "-", 0, 0, 0
-    if mode in VARIANTS[4:]:
-        matches = re.findall(r"^DECISION (\w+) ([\w-]+) ([\w-]+) (\d+) (\d+) (\d+)$",
+    if mode not in VARIANTS[:4]:
+        matches = re.findall(r"^DECISION ([\w-]+) ([\w-]+) ([\w-]+) (\d+) (\d+) (\d+)$",
                              ir.read_text(), re.M)
         require(len(matches) == 1, f"missing plan for {name}")
         choice, reason, version, lanes, rows, groups = matches[0]
-        require(choice in {"plain", *VARIANTS[4:7]} and lanes == "8", "bad plan")
-        if mode != "automatic":
+        allowed = candidates if mode == "search" else VARIANTS[4:7] if mode == "automatic" else (mode,)
+        require(choice in {"plain", *allowed} and lanes == "8", "bad plan")
+        if mode not in ("automatic", "search"):
             require(choice == (mode if int(shape["n"]) >= 8 else "plain"), "explicit plan mismatch")
     return [choice, reason, version, lanes, rows, groups, size,
             Path(obj).stat().st_size, elapsed, usage.ru_maxrss, hashlib.sha256(Path(obj).read_bytes()).hexdigest()]

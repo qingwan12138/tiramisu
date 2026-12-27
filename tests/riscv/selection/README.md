@@ -54,6 +54,9 @@ policy versions, tile dimensions, choices, build metrics and object digests.
 Each raw file must contain exactly 2,112 batches in the expected order.
 Keep the CPU, kernel and governor fixed and known for both phases. Repeated
 run IDs and repeated full timing series are rejected across both phases.
+Supply files in chronological order from a single boot. Each new
+monotonic start must be at least the previous start plus the sum of
+that process's disjoint batch durations.
 Keep fixed.json unchanged. It records the three initial file digests,
 environment, plan digest and fastest old schedule per shape.
 

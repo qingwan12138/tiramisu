@@ -12,9 +12,12 @@ empty reductions. There is no generated dispatch by operator name.
 The caller must prove that the seed and update use the stated output
 coordinates, each output reads only its own prior value and read-only inputs,
 the projections are accurate and the callbacks have no side effects.
-The builder checks binding, types, initial schedule and reserved names. Use
-a separate generator process. See `generator.cpp` for the complete installed
-header example. The static checked API still rejects symbolic domains.
+The builder checks binding, types, initial schedule and reserved names.
+After emission, keep the recorded seed, stage order, coordinates, vector
+axis, unroll labels, serial K and target intact through code generation.
+These checks also apply to scalar stages. Use a separate generator process.
+See `generator.cpp` for the complete installed header example. The static
+checked API still rejects symbolic domains.
 
 `runtime::dispatch_2d` accepts views with base, actual allocation capacity,
 element offset, outer/inner extents and positive strides. Each read descriptor
@@ -25,21 +28,74 @@ Dense means unit column stride and row stride equal to logical width.
 The fast path needs 32-byte aligned origins, independent cells, a complete
 tile, at least two ordered reduction steps, and usable VLEN >= 256 on this
 thread. Pin to compatible CPUs. Options default to the original scalar path.
-Automatic mode ranks only prebuilt complete tiles. It never runs benchmarks.
+Automatic mode ranks only linked complete tiles. It never runs benchmarks.
 Set `dynamic_options::resources` to the expected number of row, column
 and cell streams and the deployment register and code budgets. Defaults
-assume one row broadcast and one shared column vector. This is a hint.
-The layout and alias checks are independent of the cost calculation.
+assume one row broadcast and one shared column vector. These counts are
+estimates. The layout and alias checks are independent of the cost calculation.
 
-For a repeated shape, set `options.mode = schedule::policy::automatic` and
-call `auto fixed = runtime::preselect_dynamic(domain, options)` once. Pass
-`fixed` to `dispatch_2d` each time. The result contains only a schedule
+## Binding the available AOT bodies
+
+The five-field `dynamic_options` aggregate, `dispatch_2d` and
+`preselect_dynamic` retain their original signatures and behavior.
+They use r4g2, r4g4 and r6g2 with both unroll flags set. Their automatic
+mode uses static region costs. In explicit mode, budgets are only hints
+and have no effect. Width, layout, bounds, alias, independence and exact
+tile checks apply regardless of any cost hint.
+
+A scalar body is always required. For a different set, register
+only the variants actually emitted and linked for this update. For example
+the additional product body built here uses `{3,2,false,true}`.
+
+~~~cpp
+using namespace tiramisu;
+runtime::dynamic_options base;
+base.mode = schedule::policy::automatic;
+base.contract = schedule::cell_contract::independent_dense_no_alias;
+const auto variants = runtime::dynamic_variants::only({{3,2,false,true}, {4,2}});
+const runtime::linked_dynamic_options options(variants,base);
+auto fixed = runtime::preselect_linked_dynamic(domain,options);
+auto result = runtime::dispatch_linked_2d(domain,inputs,output,fixed,callback);
+~~~
+
+The declaration is an owning snapshot. `only({})` means scalar only.
+Both `options` and `fixed` can be passed to `dispatch_linked_2d`.
+The linked request has no implicit conversion to or from the original
+aggregate. A prepared request retains its immutable catalog. Moving
+either a catalog or a request keeps both objects restricted to that set.
+Construct another request to change the set.
+Rows and groups must each be at least two and their product at most 24.
+An invalid or duplicate key throws `std::invalid_argument` at construction.
+Keys include both unroll flags. Equal scores keep the scalar first, then
+ascending rows and groups and unrolled axes first, irrespective of link
+order. The callback must map the entire key to its matching linked body
+and use a scalar entry for every scalar path. See `extended.h` for an
+example on a restricted set. The runtime cannot inspect callback code
+or establish independence from a registration. A missing explicit key
+is an error before any writes. No alternate body is silently substituted.
+
+The linked API enforces resource limits for explicit and automatic requests. A malformed
+resource description rejects either request. A legal but over-budget explicit
+tile selects the scalar path. Automatic selection skips over-budget tiles.
+In particular, a dynamic body uses one copy per unrolled row and group,
+plus two bounded strip loops. An unrolled r4g2 therefore costs 10 units even
+when a strip is empty. For example, a budget of nine can admit an exact
+4×2 tile in the original automatic API and reject it in the linked API.
+With residual strips a budget of ten can admit the same linked tile even
+when a static plan would need more bodies. This affects non-default budgets.
+
+For a repeated shape with the original interface, set automatic mode and
+call `auto fixed = runtime::preselect_dynamic(domain, base)` once. Pass
+`fixed` to `dispatch_2d` each time. Preparation records a schedule
 preference. Every call rechecks the actual views, the independence contract,
 complete tiles and any required thread-local V capabilities. Recalculate the
-preference if the domain, budgets or contract change. Invalid automatic
+preference if the domain, linked set, budgets or contract change. Invalid automatic
 planning arguments throw `std::invalid_argument` before any kernel call.
-Preparation may allocate. Direct dispatch reports allocation failures with
-`-ENOMEM`. Both modes leave the original default unchanged.
+Creating a custom list may allocate. Subsequent ranking and preparation
+use fixed local scratch space and do not allocate diagnostic strings or
+regions on the heap. Packing still needs temporary buffers and reports
+allocation failures with `-ENOMEM`. Both modes leave the original default
+unchanged.
 
 Padded rows, positive non-unit strides or overlapping read spans use a
 packed scalar call. The packer copies the initial output only if requested
@@ -59,6 +115,22 @@ including 120 no-op calls and 180 packed calls. Dyadic inputs make the
 reference exact. Separate invalid metadata and post-write failure cases
 must also pass. The three operators are product, a scaled update reading C,
 and squared distance. The dynamic ABI is identical across all shapes.
+
+The default command also runs 540 separate checks before printing the
+original counts. To report only the new checks, run
+`taskset -c "$cpu" ./check_dynamic --extended`. The cases use a
+16×40 output, K=8 or K=0, three layouts, both guard placements and two
+consecutive calls. Product, scaled product and distance distinguish
+reversed K on their first call. A second product distinguishes fused
+and separately rounded multiply/add. The remaining cases cover NaNs,
+signed zeros, infinities, subnormal values and repeated seed-only updates.
+NaNs are compared by classification and zero by sign. Every layout
+checks untouched padding. Three product cases also use the separately
+linked partially unrolled r3g2 body with explicit, automatic and prepared
+requests. At VLEN 256 or 512 the report includes 204 vector calls, of
+which 54 use that body, 156 dense scalar and 180 packed calls. Without
+V or at VLEN 128 the counts are 360 dense scalar and 180 packed. The extra
+object is excluded from the twelve-object timing experiment below.
 
 ## Measuring dispatch and symbolic kernels
 
@@ -108,6 +180,13 @@ python3 -I report-dynamic.py --commit "$SHA" --cpu "$CPU" --driver-sha256 "$DRIV
     --pair samples/1.csv samples/1.log --pair samples/2.csv samples/2.log \
     --pair samples/3.csv samples/3.log > report.csv
 ~~~
+
+The separate threads.cpp check shares the same preselected requests across
+two callers. Its RV64GC driver simulates per-thread Linux capability and
+V-state responses, including current versus next-exec policy, and uses
+the QEMU vlenb CSR only when permitted. It checks dispatch decisions and
+query counts. The numeric and protected-page cases use the actual AOT
+objects in check_dynamic.
 
 Preserve all samples, return statuses, system snapshots and per-file
 digests. Repeat with fresh processes in another directory. The reporter

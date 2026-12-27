@@ -80,8 +80,22 @@ inline bool online_x100(int cpu) {
 }
 #endif
 
+// A callback may synchronously call another block operation. Never start a
+// second pool or wait for the worker that is already serving this callback.
+inline bool &inside_callback() {
+    static thread_local bool active = false;
+    return active;
+}
+
+struct callback_scope {
+    const bool outer = inside_callback();
+    callback_scope() { inside_callback() = true; }
+    ~callback_scope() { inside_callback() = outer; }
+};
+
 template<class Kernel>
 int invoke(Kernel &kernel, block_range range) noexcept {
+    callback_scope scope;
     try {
         return kernel(range);
     } catch (...) {
@@ -194,6 +208,8 @@ parallel_result parallel_x100_blocks(std::size_t blocks, const std::vector<int> 
                                      Serial &&serial, Vector &&vector,
                                      std::size_t minimum_blocks_per_worker = 1) {
     if (!blocks) return {parallel_path::empty, 0, 0};
+    if (parallel_detail::inside_callback())
+        return parallel_detail::fallback(blocks, serial, parallel_path::preflight);
     if (!cpus.empty() && blocks / cpus.size() < std::max<std::size_t>(1, minimum_blocks_per_worker))
         return parallel_detail::fallback(blocks, serial, parallel_path::small);
 #if defined(__linux__)

@@ -631,6 +631,10 @@ void tiramisu::computation::tag_vector_level(int dim, int length)
     assert(length > 0);
 
     this->get_function()->add_vector_dimension(this->get_name(), dim, length);
+    auto &tag = get_function()->vector_dimensions.back();
+    tag.manual_source = this;
+    if (get_schedule() && iteration_domain && dim >= 0 && dim < get_loop_levels_number())
+        tag.coordinates = vector_coordinates(dim);
 
     DEBUG_INDENT(-4);
 }
@@ -1247,6 +1251,19 @@ std::shared_ptr<isl_map> computation::vector_coordinates(int level) const
     return std::shared_ptr<isl_map>(map, isl_map_free);
 }
 
+void computation::record_vector_coordinates(std::size_t previous_tags)
+{
+    auto &tags = get_function()->vector_dimensions;
+    if (tags.size() != previous_tags + 1)
+        ERROR("Expected one vector tag for " << get_name(), true);
+    auto &tag = tags.back();
+    // Explicit RVV scheduling is checked even by target-free IR generation.
+    tag.manual_source = nullptr;
+    tag.coordinates = get_update(0).vector_coordinates(tag.level);
+    if (!tag.coordinates)
+        ERROR("Cannot identify vector axis for " << tag.name, true);
+}
+
 bool computation::vectorize(var L, const Halide::Target &target)
 {
     // Blocks have no schedule or result type of their own.
@@ -1318,14 +1335,8 @@ bool computation::vectorize(var L, const Halide::Target &target)
         tag_vector_level(level, lanes);
     else
         vectorize(L, lanes);
-    if (target.arch == Halide::Target::RISCV) {
-        if (f->vector_dimensions.size() != tags + 1)
-            ERROR("Expected one vector tag for " << get_name(), true);
-        auto &tag = f->vector_dimensions.back();
-        tag.coordinates = get_update(0).vector_coordinates(tag.level);
-        if (!tag.coordinates)
-            ERROR("Cannot identify vector axis for " << tag.name, true);
-    }
+    if (target.arch == Halide::Target::RISCV)
+        record_vector_coordinates(tags);
     return true;
 }
 
@@ -7128,6 +7139,18 @@ bool computation::separateAndSplit(int L0, int v)
      * two different schedules.  Their schedule restricts them to a smaller domain
      * (the full or the separated domains) and schedule one after the other.
      */
+    // A strictly inner split can partition the statement into full and
+    // remainder definitions. Only a still-valid outer tag on the original
+    // definition may follow its restricted domain.
+    auto &tags = get_function()->vector_dimensions;
+    std::vector<size_t> enclosing;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        const auto &tag = tags[i];
+        if (tag.manual_source != this || tag.level >= L0 || !tag.coordinates) continue;
+        const auto before = vector_coordinates(tag.level);
+        if (before && isl_map_is_equal(before.get(), tag.coordinates.get()) == isl_bool_true)
+            enclosing.push_back(i);
+    }
     this->separate(L0, loop_bound, v,loop_lower_bound);
 
     // Make a copy of the schedule before splitting so that we revert the
@@ -7160,6 +7183,12 @@ bool computation::separateAndSplit(int L0, int v)
 
     this->get_function()->align_schedules();
 
+    for (size_t i : enclosing) {
+        auto &tag = tags[i];
+        const auto after = vector_coordinates(tag.level);
+        if (after && isl_map_is_subset(after.get(), tag.coordinates.get()) == isl_bool_true)
+            tag.coordinates = after;
+    }
     DEBUG_INDENT(-4);
 
     return split_happened;
@@ -8734,6 +8763,7 @@ void tiramisu::computation::add_associated_let_stmt(std::string variable_name, t
     DEBUG(3, tiramisu::str_dump("Expression: ")); e.dump(false);
 
     this->associated_let_stmts.push_back({variable_name, e});
+    ++expression_revision;
 
     DEBUG_INDENT(-4);
 }
@@ -8800,6 +8830,7 @@ void tiramisu::computation::set_expression(const tiramisu::expr &e)
     DEBUG(3, tiramisu::str_dump(""));
 
     this->expression = modified_e.copy();
+    ++expression_revision;
 
     DEBUG_INDENT(-4);
 }

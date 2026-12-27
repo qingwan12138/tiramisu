@@ -109,6 +109,12 @@ find_package(Threads REQUIRED)
 
 ### Create targets ###
 
+set(_tiramisu_libdir lib)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT USE_GPU AND NOT USE_MPI)
+  set(_tiramisu_config_dir "${_tiramisu_libdir}/cmake/Tiramisu")
+  set(_tiramisu_sdk_script "${CMAKE_CURRENT_BINARY_DIR}/CheckTiramisuSdk.cmake")
+endif()
+
 add_subdirectory(src)
 
 option(WITH_RISCV_TESTS "Test x86 and RV64 Linux AOT generation with QEMU" OFF)
@@ -126,11 +132,43 @@ endif()
 ## SETUP INSTALLS:
 
 install(TARGETS tiramisu
-EXPORT tiramisu_Targets
-LIBRARY DESTINATION lib
+EXPORT TiramisuCpuTargets
+LIBRARY DESTINATION ${_tiramisu_libdir}
 INCLUDES DESTINATION include
 PUBLIC_HEADER DESTINATION include/tiramisu
 )
+
+# Export the CPU generator independently of the optional bindings and scheduler.
+if(_tiramisu_sdk_script)
+  include(CMakePackageConfigHelpers)
+  # Record only the dependency ABI names. Recompute all paths at consumption.
+  set(_tiramisu_halide_soname libHalide.so)
+  if(Halide_VERSION_MAJOR)
+    string(APPEND _tiramisu_halide_soname ".${Halide_VERSION_MAJOR}")
+  endif()
+  file(REAL_PATH "${ISLLib}" _tiramisu_isl_path)
+  get_filename_component(_tiramisu_isl_name "${_tiramisu_isl_path}" NAME)
+  string(REGEX MATCH "^libisl[.]so([.][0-9]+)?" _tiramisu_isl_soname "${_tiramisu_isl_name}")
+  if(NOT _tiramisu_isl_soname)
+    set(_tiramisu_isl_soname libisl.so)
+  endif()
+  # Resolve the configuration-specific library name without its build path.
+  set(_tiramisu_sdk_library "${_tiramisu_libdir}/$<TARGET_FILE_NAME:tiramisu>")
+  set(_tiramisu_config "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/TiramisuConfig.cmake")
+  configure_package_config_file(cmake/TiramisuConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/TiramisuConfig.cmake.in"
+    INSTALL_DESTINATION "${_tiramisu_config_dir}")
+  file(GENERATE OUTPUT "${_tiramisu_config}"
+    INPUT "${CMAKE_CURRENT_BINARY_DIR}/TiramisuConfig.cmake.in")
+  install(EXPORT TiramisuCpuTargets FILE TiramisuTargets.cmake
+    NAMESPACE Tiramisu:: DESTINATION "${_tiramisu_config_dir}")
+  install(FILES "${_tiramisu_config}" DESTINATION "${_tiramisu_config_dir}")
+  # CMake has now rewritten the RPATH and applied any requested stripping.
+  install(CODE "
+    set(_sdk_action installed)
+    set(_sdk_library \"${_tiramisu_sdk_library}\")
+    include(\"${_tiramisu_sdk_script}\")")
+endif()
 
 if (USE_AUTO_SCHEDULER)
    install(TARGETS tiramisu_auto_scheduler

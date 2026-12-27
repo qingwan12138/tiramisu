@@ -110,7 +110,7 @@ int main(int argc, char **argv) try {
               "predeclared iterator");
         check(!sch::register_block(keep, "candidate", seed, z, rows, cols, step_origin,
                                    depth, target, {4, 2}, contract, update), "legacy iterator collision");
-    } else if (mode == "check" || mode == "emit") {
+    } else if (mode == "check" || mode == "emit" || mode == "search") {
         const auto checked = analyze(options);
         check(checked.state == sch::decision::applied, "Expected a tile, got " + checked.reason);
         check(checked.lanes == 8 && !checked.cache_hit && !checked.cache_key.empty(),
@@ -120,6 +120,58 @@ int main(int argc, char **argv) try {
         check(checked.variant != choice, "offline fixture must override the cost minimum");
         const auto record = sch::cache_record(checked, choice);
         check(!record.empty() && sch::cache_record(checked, "r99g1").empty(), "cache candidates");
+        auto search = options;
+        search.candidates = {{4,2}, {3,2}, {3,2,false,true}};
+        search.cached_record = record;
+        const auto ranked = analyze(search);
+        check(ranked.version == "ordered-f32-v2" && !ranked.cache_hit &&
+              ranked.candidates.size() == 4 && ranked.cache_key != checked.cache_key,
+              "static search did not isolate its candidates");
+        search.cached_record = sch::cache_record(ranked, "r3g2-loop-r");
+        const auto loop = analyze(search);
+        check(loop.cache_hit && loop.state == sch::decision::applied &&
+              loop.tile.rows == 3 && !loop.tile.unroll_rows && loop.tile.unroll_groups,
+              "loop policy lost on cache lookup");
+        std::swap(search.candidates[0], search.candidates[1]);
+        check(!analyze(search).cache_hit, "candidate reordering must invalidate the cache");
+        auto changed = loop;
+        changed.options.candidates = search.candidates;
+        check(!apply(changed, "candidate"), "stale candidate order accepted");
+        search.candidates.pop_back();
+        check(!analyze(search).cache_hit, "removed variant hit the cache");
+        search.candidates.push_back(search.candidates[0]);
+        check(analyze(search).state == sch::decision::invalid, "duplicate variant accepted");
+        int invoked = 0;
+        auto observe = [&](expr u, expr v, expr t) { ++invoked; return update(u, v, t); };
+        auto invalid_before_fallback = [&](const char *reason) {
+            auto reject = [&](int m, int n, int k, const Halide::Target &for_target,
+                              sch::cell_contract layout) {
+                auto plan = sch::analyze(seed, z, m, n, step_origin, k,
+                                         for_target, layout, observe, search);
+                check(plan.state == sch::decision::invalid && plan.reason == reason && !invoked &&
+                      plan.candidates.empty(), "invalid search masked by " + plan.reason);
+            };
+            reject(rows, 7, depth, target, contract);
+            reject(rows, cols, 1, target, contract);
+            reject(0, cols, depth, target, contract);
+            reject(rows, cols, depth, relaxed, contract);
+            reject(rows, cols, depth, target, sch::cell_contract::unknown);
+            reject(rows, cols, depth, target, contract);
+            original();
+        };
+        invalid_before_fallback("duplicate-tile");
+        search.candidates = {{0,1}};
+        invalid_before_fallback("invalid-tile");
+        search.mode = sch::policy::explicit_tile;
+        check(analyze(search).state == sch::decision::invalid, "ambiguous modes accepted");
+        original();
+        if (mode == "search") {
+            check(apply(loop, "candidate") && !keep.empty(), "apply searched plan");
+            isl_map_free(before);
+            tiramisu::codegen({&x, &y, &z}, "checked_reduction.o", target);
+            std::cout << "PASS: installed generator " << loop.version << " " << loop.variant << '\n';
+            return 0;
+        }
         if (mode == "emit") {
             std::ifstream file("offline.record", std::ios::binary);
             options.cached_record.assign(std::istreambuf_iterator<char>(file), {});

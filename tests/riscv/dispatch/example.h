@@ -38,7 +38,9 @@ constexpr auto contract = sch::cell_contract::independent_dense_no_alias;
 int index_for(const dynamic_result &p) {
     if (p.path != dynamic_path::vector_tiles) return 0;
     for (int v = 1; v < 4; ++v)
-        if (p.tile.rows == tiles[v].rows && p.tile.groups == tiles[v].groups) return v;
+        if (p.tile.rows == tiles[v].rows && p.tile.groups == tiles[v].groups &&
+            p.tile.unroll_rows == tiles[v].unroll_rows &&
+            p.tile.unroll_groups == tiles[v].unroll_groups) return v;
     throw std::logic_error("unsupported selected tile");
 }
 
@@ -71,15 +73,20 @@ struct Trial {
     Layout layout;
 };
 
-int invoke(int op, int v, const dynamic_result &p, std::array<const float *, 2> src,
-           float *dst, int m, int n, int k) {
+int invoke_kernel(Kernel kernel, const dynamic_result &p, std::array<const float *, 2> src,
+                  float *dst, int m, int n, int k) {
     int32_t dims[] = {m, n, k, p.row_blocks, p.col_blocks};
     using Halide::Runtime::Buffer;
     Buffer<int32_t> shape(dims, 5);
     Buffer<const float> x(src[0], std::max(1,k), k ? m : 1);
     Buffer<const float> y(src[1], k ? n : 1, std::max(1,k));
     Buffer<float> out(dst, n, m);
-    return programs[op][v](shape.raw_buffer(), x.raw_buffer(), y.raw_buffer(), out.raw_buffer());
+    return kernel(shape.raw_buffer(), x.raw_buffer(), y.raw_buffer(), out.raw_buffer());
+}
+
+int invoke(int op, int v, const dynamic_result &p, std::array<const float *, 2> src,
+           float *dst, int m, int n, int k) {
+    return invoke_kernel(programs[op][v], p, src, dst, m, n, k);
 }
 }  // namespace
 #undef PROGRAM

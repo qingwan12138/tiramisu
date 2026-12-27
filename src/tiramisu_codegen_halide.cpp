@@ -1,3 +1,4 @@
+#include <climits>
 #include <map>
 #include <isl/aff.h>
 #include <isl/set.h>
@@ -1309,6 +1310,22 @@ isl_ast_node *generator::stmt_code_generator(isl_ast_node *node, isl_ast_build *
 
     for (auto comp: filtered_comp_vec)
     {
+        // The input to the AST builder is the time-space domain without
+        // its duplicate ID. Its outputs are the loops actually emitted.
+        // In particular, an outer singleton can disappear and put an
+        // equally wide reduction at the depth of an independent vector.
+        for (auto &tag : func->vector_dimensions) {
+            if (!tag.ast_axis_matches || tag.name != comp->get_name()) continue;
+            auto *loops = isl_map_from_union_map(isl_ast_build_get_schedule(build));
+            const int axis = loop_level_into_dynamic_dimension(tag.level) - 1;
+            auto *same = loops && axis < static_cast<int>(isl_map_dim(loops, isl_dim_in)) &&
+                         tag.level < static_cast<int>(isl_map_dim(loops, isl_dim_out)) ?
+                isl_map_equate(isl_map_copy(loops), isl_dim_in, axis, isl_dim_out, tag.level) : nullptr;
+            tag.ast_axis_matches = same && isl_map_is_equal(same, loops) == isl_bool_true;
+            isl_map_free(same);
+            isl_map_free(loops);
+        }
+
         // Mark "comp" as the computation associated with this node.
         isl_id *annotation_id = isl_id_alloc(func->get_isl_ctx(), "", (void *)comp);
         node = isl_ast_node_set_annotation(node, annotation_id);
@@ -1446,15 +1463,32 @@ void print_isl_ast_expr_vector(
     }
 }
 
-template <typename T, int N>
-Halide::Expr halide_expr_from_isl_ast_expr_temp(isl_ast_expr *isl_expr)
+// A quotient or remainder may fit in a dimension even when the numerator
+// would overflow an iterator. Widen the entire operand tree before those
+// operations and comparisons. Keep ordinary affine ramps at the declared
+// width so the vectorizer can still recognize contiguous loads and stores.
+static Halide::Expr lower_isl_integer_expr(isl_ast_expr *isl_expr, bool wide_parent)
 {
     Halide::Expr result;
+    bool wide = wide_parent;
+    if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_op)
+    {
+        const auto op = isl_ast_expr_get_op_type(isl_expr);
+        wide = wide || (op != isl_ast_op_add && op != isl_ast_op_sub &&
+                        op != isl_ast_op_mul && op != isl_ast_op_minus);
+    }
+    const auto type = Halide::Int(wide ? 64 : 32);
 
     if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_int)
     {
         isl_val *init_val = isl_ast_expr_get_val(isl_expr);
-        result = Halide::Expr(static_cast<T>(isl_val_get_num_si(init_val)));
+        if (isl_val_cmp_si(init_val, wide ? LONG_MIN : INT32_MIN) < 0 ||
+            isl_val_cmp_si(init_val, wide ? LONG_MAX : INT32_MAX) > 0)
+        {
+            isl_val_free(init_val);
+            ERROR("ISL literal exceeds the supported integer range.", true);
+        }
+        result = Halide::cast(type, Halide::Expr(static_cast<int64_t>(isl_val_get_num_si(init_val))));
         isl_val_free(init_val);
     }
     else if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_id)
@@ -1463,26 +1497,27 @@ Halide::Expr halide_expr_from_isl_ast_expr_temp(isl_ast_expr *isl_expr)
         std::string name_str(isl_id_get_name(identifier));
         isl_id_free(identifier);
         result = Halide::Internal::Variable::make(halide_type_from_tiramisu_type(global::get_loop_iterator_data_type()), name_str);
+        result = Halide::cast(type, result);
     }
     else if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_op)
     {
         Halide::Expr op0, op1, op2;
 
         isl_ast_expr *expr0 = isl_ast_expr_get_op_arg(isl_expr, 0);
-        op0 = halide_expr_from_isl_ast_expr_temp<T, N>(expr0);
+        op0 = lower_isl_integer_expr(expr0, wide);
         isl_ast_expr_free(expr0);
 
         if (isl_ast_expr_get_op_n_arg(isl_expr) > 1)
         {
             isl_ast_expr *expr1 = isl_ast_expr_get_op_arg(isl_expr, 1);
-            op1 = halide_expr_from_isl_ast_expr_temp<T, N>(expr1);
+            op1 = lower_isl_integer_expr(expr1, wide);
             isl_ast_expr_free(expr1);
         }
 
         if (isl_ast_expr_get_op_n_arg(isl_expr) > 2)
         {
             isl_ast_expr *expr2 = isl_ast_expr_get_op_arg(isl_expr, 2);
-            op2 = halide_expr_from_isl_ast_expr_temp<T, N>(expr2);
+            op2 = lower_isl_integer_expr(expr2, wide);
             isl_ast_expr_free(expr2);
         }
 
@@ -1518,7 +1553,7 @@ Halide::Expr halide_expr_from_isl_ast_expr_temp(isl_ast_expr *isl_expr)
                     for(int i=1;i<nb;i++)
                     {
                         isl_ast_expr *expr_itr = isl_ast_expr_get_op_arg(isl_expr, i);
-                        Halide::Expr current_op = halide_expr_from_isl_ast_expr_temp<T, N>(expr_itr);
+                        Halide::Expr current_op = lower_isl_integer_expr(expr_itr, wide);
 
                         result = Halide::Internal::Max::make(result, current_op);
                         
@@ -1540,7 +1575,7 @@ Halide::Expr halide_expr_from_isl_ast_expr_temp(isl_ast_expr *isl_expr)
                     for(int i=1;i<nb;i++)
                     {
                         isl_ast_expr *expr_itr = isl_ast_expr_get_op_arg(isl_expr, i);
-                        Halide::Expr current_op = halide_expr_from_isl_ast_expr_temp<T, N>(expr_itr);
+                        Halide::Expr current_op = lower_isl_integer_expr(expr_itr, wide);
 
                         result = Halide::Internal::Min::make(result, current_op);
                         
@@ -1563,12 +1598,11 @@ Halide::Expr halide_expr_from_isl_ast_expr_temp(isl_ast_expr *isl_expr)
                 result = Halide::Internal::Mul::make(op0, op1);
                 break;
             case isl_ast_op_div:
-                result = Halide::Internal::Div::make(op0, op1);
-                break;
             case isl_ast_op_fdiv_q:
             case isl_ast_op_pdiv_q:
+                // Halide integer division already floors for a positive
+                // divisor. Calling floor() would round the quotient via FP32.
                 result = Halide::Internal::Div::make(op0, op1);
-                result = Halide::Internal::Cast::make(Halide::Int(N), Halide::floor(result));
                 break;
             case isl_ast_op_zdiv_r:
             case isl_ast_op_pdiv_r:
@@ -1608,15 +1642,14 @@ Halide::Expr halide_expr_from_isl_ast_expr_temp(isl_ast_expr *isl_expr)
         ERROR("Translating an unsupported ISL expression in a Halide expression.", 1);
     }
 
+    if (wide && !wide_parent && result.type().is_int())
+        result = Halide::cast(Halide::Int(32), result);
     return result;
 }
 
 Halide::Expr halide_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
 {
-    if (global::get_loop_iterator_data_type() == p_int32)
-        return halide_expr_from_isl_ast_expr_temp<int32_t, 32>(isl_expr);
-    else
-        return halide_expr_from_isl_ast_expr_temp<int64_t, 64>(isl_expr);
+    return lower_isl_integer_expr(isl_expr, global::get_loop_iterator_data_type() != p_int32);
 }
 
 std::vector<std::pair<std::string, Halide::Expr>> let_stmts_vector;
@@ -2520,10 +2553,41 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
     return result;
 }
 
+bool function::vector_axis_matches(const vector_dimension &tag) const
+{
+    const auto stages = get_computation_by_name(tag.name);
+    // Integer-width vectorize() tags update zero after splitting off a
+    // remainder, before renaming. Other definitions cannot share its tag.
+    const bool matches = tag.manual_source ?
+        !stages.empty() && stages.front() == tag.manual_source : stages.size() == 1;
+    const auto current = tag.coordinates && matches && stages.front()->get_schedule() ?
+        stages.front()->vector_coordinates(tag.level) : nullptr;
+    return current && isl_map_is_equal(tag.coordinates.get(), current.get()) == isl_bool_true;
+}
+
+static void report_changed_vector_axis(const std::string &name, int level)
+{
+    ERROR("Vector axis changed for " << name << " at level " << level
+          << ". Apply interchange and tiling before vectorize().", true);
+}
+
+void function::validate_generated_schedule(const Halide::Target &target) const
+{
+    if (stmt_ordered_count != ordered_stages.size())
+        ERROR("Ordered stages changed after generating the Halide statement.", true);
+    if (target.has_feature(Halide::Target::RVV) && invalid_stmt_axis.second >= 0)
+        report_changed_vector_axis(invalid_stmt_axis.first, invalid_stmt_axis.second);
+}
+
 void function::gen_halide_stmt()
 {
     DEBUG_FCT_NAME(3);
     DEBUG_INDENT(4);
+
+    // Low-level callers may generate a statement before choosing a target.
+    validate_ordered_stages();
+    if (ast_ordered_count != ordered_stages.size())
+        ERROR("Ordered stages changed after generating the ISL AST.", true);
 
     DEBUG(3, this->gen_c_code());
 
@@ -2538,18 +2602,15 @@ void function::gen_halide_stmt()
     stmt = tiramisu::generator::halide_stmt_from_isl_node(*this, this->get_isl_ast(), 0, generated_stmts, false);
 
     // A fused loop consumes only one tag when its ForType is chosen. Check
-    // every RVV target-width tag against the final schedule before publishing
+    // every guarded RVV tag against the final schedule before publishing
     // the IR, even when an earlier tag won or ISL elided the loop.
+    std::pair<std::string, int> invalid_axis{"", -1};
     for (const auto &tag : vector_dimensions) {
-        if (!tag.coordinates)
-            continue;
-        const auto stages = get_computation_by_name(tag.name);
-        const auto current = stages.size() == 1 ?
-            stages.front()->vector_coordinates(tag.level) : nullptr;
-        if (!current || isl_map_is_equal(tag.coordinates.get(), current.get()) != isl_bool_true) {
-            ERROR("Vector axis changed for " << tag.name << " at level " << tag.level
-                  << ". Apply interchange and tiling before vectorize().", true);
-        }
+        if (tag.ast_axis_matches && vector_axis_matches(tag)) continue;
+        if (!tag.manual_source) report_changed_vector_axis(tag.name, tag.level);
+        // A manual tag has no target yet. Retain its failure with this
+        // statement even if the schedule or tags are later restored.
+        if (invalid_axis.second < 0) invalid_axis = {tag.name, tag.level};
     }
 
     DEBUG(3, tiramisu::str_dump("The following Halide statement was generated:\n"); std::cout << stmt << std::endl);
@@ -2635,6 +2696,8 @@ void function::gen_halide_stmt()
     stmt = Halide::Internal::ProducerConsumer::make_produce("", stmt);
 
     this->halide_stmt = stmt;
+    invalid_stmt_axis = std::move(invalid_axis);
+    stmt_ordered_count = ordered_stages.size();
 
     DEBUG(3, tiramisu::str_dump("\n\nGenerated Halide stmt before lowering:"));
     DEBUG(3, std::cout << stmt);
@@ -2689,6 +2752,89 @@ isl_ast_node *for_code_generator_after_for(isl_ast_node *node, isl_ast_build *bu
   */
 
 
+// Only lower pure arithmetic here. Resolving a parameter, call or buffer
+// access would require the enclosing statement's index expressions.
+static bool literal_arithmetic(const tiramisu::expr &e)
+{
+    if (e.get_expr_type() == e_val) return true;
+    if (e.get_expr_type() != e_op) return false;
+    switch (e.get_op_type()) {
+    case o_cast: case o_minus:
+    case o_add: case o_sub: case o_mul: case o_div: case o_mod: case o_min: case o_max:
+    case o_left_shift: case o_right_shift: case o_select:
+    case o_lt: case o_le: case o_gt: case o_ge: case o_eq: case o_ne:
+    case o_logical_and: case o_logical_or: case o_logical_not:
+        for (int i = 0; i < e.get_n_arg(); ++i)
+            if (!literal_arithmetic(e.get_operand(i))) return false;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Halide dimensions are signed 32-bit even on a LargeBuffers target. The
+// product of a representable stride and extent fits in int64_t, but is not
+// necessarily a representable stride for the next dimension.
+int64_t generator::dense_shape(const buffer &b, halide_dimension_t *shape)
+{
+    const auto &sizes = b.get_dim_sizes();
+    int64_t stride = 1;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (stride > INT32_MAX) {
+            ERROR("Buffer " << b.get_name() << " stride exceeds the Halide dimension range.", true);
+        }
+        const auto &size = sizes[sizes.size() - 1 - i];
+        if (size.get_data_type() < p_uint8 || size.get_data_type() > p_int64) {
+            ERROR("Buffer " << b.get_name() << " requires an integer extent.", true);
+        }
+        int64_t extent = -1;
+        if (size.get_expr_type() == e_val) {
+            extent = size.get_int_val();
+        } else if (literal_arithmetic(size)) {
+            std::vector<isl_ast_expr *> none;
+            const auto value = Halide::Internal::simplify(
+                halide_expr_from_tiramisu_expr(nullptr, none, size));
+            if (const auto *s = Halide::Internal::as_const_int(value)) extent = *s;
+            else if (const auto *u = Halide::Internal::as_const_uint(value))
+                extent = *u <= INT32_MAX ? static_cast<int64_t>(*u) : -1;
+        } else {
+            stride = -1;
+            continue;
+        }
+        if (extent < 0 || extent > INT32_MAX) {
+            ERROR("Buffer " << b.get_name() << " extent exceeds the Halide dimension range.", true);
+        }
+        if (stride < 0) continue;
+        if (shape) {
+            shape[i] = halide_dimension_t{0, static_cast<int32_t>(extent), static_cast<int32_t>(stride), 0};
+        }
+        stride *= extent;
+    }
+    return stride;
+}
+
+void function::validate_static_buffer_sizes(const Halide::Target &target) const
+{
+    const int64_t limit = target.maximum_buffer_size();
+    for (const auto &entry : get_buffers()) {
+        auto &b = *entry.second;
+        const int64_t elements = generator::dense_shape(b, nullptr);
+        if (elements < 0) continue;
+        const int bytes = halide_type_from_tiramisu_type(b.get_elements_type()).bytes();
+        if (bytes <= 0 || elements > limit / bytes) {
+            ERROR("Buffer " << b.get_name() << " byte count exceeds the target limit of "
+                  << limit << ". Check the shape and the LargeBuffers target feature.", true);
+        }
+    }
+}
+
+static inline bool needs_wide_index(int dims, const halide_dimension_t *shape)
+{
+    if (dims <= 0) return false;
+    const auto &outer = shape[dims - 1];
+    return static_cast<int64_t>(outer.extent) * outer.stride - 1 > INT32_MAX;
+}
+
 static inline Halide::Expr empty_index()
 {
     if (global::get_loop_iterator_data_type() == p_int32)
@@ -2706,11 +2852,14 @@ Halide::Expr generator::linearize_access(int dims, const halide_dimension_t *sha
 
     // ISL dimension is ordered from outermost to innermost.
 
-    Halide::Expr index {empty_index()};
+    const bool wide = needs_wide_index(dims, shape);
+    Halide::Expr index = wide ? Halide::Expr(int64_t{0}) : empty_index();
     for (int i = dims; i >= 1; --i)
     {
         isl_ast_expr *operand = isl_ast_expr_get_op_arg(index_expr, i);
         Halide::Expr operand_h = halide_expr_from_isl_ast_expr(operand);
+        // Widen before multiplication, including compile-time constant indices.
+        if (wide) operand_h = Halide::cast(Halide::Int(64), operand_h);
         index += operand_h * Halide::Expr(shape[dims - i].stride);
         isl_ast_expr_free(operand);
     }
@@ -2729,11 +2878,13 @@ Halide::Expr generator::linearize_access(int dims, const halide_dimension_t *sha
 
     // ISL dimension is ordered from outermost to innermost.
 
-    Halide::Expr index {empty_index()};
+    const bool wide = needs_wide_index(dims, shape);
+    Halide::Expr index = wide ? Halide::Expr(int64_t{0}) : empty_index();
     for (int i = dims; i >= 1; --i)
     {
         std::vector<isl_ast_expr *> ie = {};
         Halide::Expr operand_h = generator::halide_expr_from_tiramisu_expr(NULL, ie, index_expr[i-1]);
+        if (wide) operand_h = Halide::cast(Halide::Int(64), operand_h);
         index += operand_h * Halide::Expr(shape[dims - i].stride);
     }
 
@@ -2756,7 +2907,9 @@ Halide::Expr generator::linearize_access(int dims, std::vector<Halide::Expr> &st
     {
         std::vector<isl_ast_expr *> ie = {};
         Halide::Expr operand_h = generator::halide_expr_from_tiramisu_expr(NULL, ie, index_expr[i-1]);
-        index += operand_h * strides[dims - i];
+        // Halide's compound assignment would narrow the sum to the initial
+        // iterator type even when a symbolic stride is 64-bit.
+        index = index + operand_h * strides[dims - i];
     }
 
     DEBUG_INDENT(-4);
@@ -2778,7 +2931,7 @@ Halide::Expr generator::linearize_access(int dims, std::vector<Halide::Expr> &st
     {
         isl_ast_expr *operand = isl_ast_expr_get_op_arg(index_expr, i);
         Halide::Expr operand_h = halide_expr_from_isl_ast_expr(operand);
-        index += operand_h * strides[dims - i];
+        index = index + operand_h * strides[dims - i];
         isl_ast_expr_free(operand);
     }
 
@@ -3099,20 +3252,15 @@ void computation::create_halide_assignment()
             // Tiramisu buffer is from outermost to innermost, whereas Halide buffer is
             // from innermost to outermost; thus, we need to reverse the order
             halide_dimension_t *shape = new halide_dimension_t[tiramisu_buffer->get_dim_sizes().size()];
-            int stride = 1;
             std::vector<Halide::Expr> strides_vector;
 
-            if (tiramisu_buffer->has_constant_extents()) {
-                for (int i = 0; i < buf_dims; i++) {
-                    shape[i].min = 0;
-                    int dim_idx = tiramisu_buffer->get_dim_sizes().size() - i - 1;
-                    shape[i].extent = (int) tiramisu_buffer->get_dim_sizes()[dim_idx].get_int_val();
-                    shape[i].stride = stride;
-                    stride *= (int) tiramisu_buffer->get_dim_sizes()[dim_idx].get_int_val();
-                }
-            } else {
+            const bool constant_shape = generator::dense_shape(*tiramisu_buffer, shape) >= 0;
+            if (!constant_shape) {
                 std::vector<isl_ast_expr *> empty_index_expr;
-                Halide::Expr stride_expr = Halide::Expr(1);
+                // Symbolic dimensions have no provable 32-bit element bound.
+                // Preserve library call index types and use wide CPU addresses.
+                Halide::Expr stride_expr = this->lhs_access_type == tiramisu::o_access ?
+                    Halide::Expr(int64_t{1}) : Halide::Expr(1);
                 for (int i = 0; i < tiramisu_buffer->get_dim_sizes().size(); i++) {
                     int dim_idx = tiramisu_buffer->get_dim_sizes().size() - i - 1;
                     strides_vector.push_back(stride_expr);
@@ -3132,7 +3280,7 @@ void computation::create_halide_assignment()
 
 
             Halide::Expr index;
-            if (tiramisu_buffer->has_constant_extents())
+            if (constant_shape)
                 index = tiramisu::generator::linearize_access(buf_dims, shape, this->index_expr[0]);
             else
                 index = tiramisu::generator::linearize_access(buf_dims, strides_vector, this->index_expr[0]);
@@ -3153,7 +3301,7 @@ void computation::create_halide_assignment()
             halide_call_args.resize(this->library_call_args.size());
             if (this->lhs_access_type == tiramisu::o_access) { // The majority of computations have this access type for the left hand side
                 if (tiramisu_buffer->get_argument_type() == tiramisu::a_output) {
-                    if (tiramisu_buffer->has_constant_extents()) {
+                    if (constant_shape) {
                         Halide::Buffer<> buffer =
                                 Halide::Buffer<>(
                                         halide_type_from_tiramisu_type(tiramisu_buffer->get_elements_type()),
@@ -3758,26 +3906,19 @@ Halide::Expr generator::halide_expr_from_tiramisu_expr(const tiramisu::function 
                 // Tiramisu buffer is from outermost to innermost, whereas Halide buffer is from innermost
                 // to outermost; thus, we need to reverse the order
                 halide_dimension_t *shape = new halide_dimension_t[tiramisu_buffer->get_dim_sizes().size()];
-                int stride = 1;
                 std::vector<Halide::Expr> strides_vector;
 
-                if (tiramisu_buffer->has_constant_extents())
+                const bool constant_shape = generator::dense_shape(*tiramisu_buffer, shape) >= 0;
+                if (constant_shape)
                 {
                     DEBUG(10, tiramisu::str_dump("Buffer has constant extents."));
-                    for (size_t i = 0; i < tiramisu_buffer->get_dim_sizes().size(); i++)
-                    {
-                        shape[i].min = 0;
-                        int dim_idx = tiramisu_buffer->get_dim_sizes().size() - i - 1;
-                        shape[i].extent = (int)tiramisu_buffer->get_dim_sizes()[dim_idx].get_int_val();
-                        shape[i].stride = stride;
-                        stride *= (int)tiramisu_buffer->get_dim_sizes()[dim_idx].get_int_val();
-                    }
                 }
                 else
                 {
                     DEBUG(10, tiramisu::str_dump("Buffer has non-constant extents."));
                     std::vector<isl_ast_expr *> empty_index_expr;
-                    Halide::Expr stride_expr = Halide::Expr(1);
+                    Halide::Expr stride_expr = tiramisu_expr.get_op_type() == tiramisu::o_access ?
+                        Halide::Expr(int64_t{1}) : Halide::Expr(1);
                     for (int i = 0; i < tiramisu_buffer->get_dim_sizes().size(); i++)
                     {
                         int dim_idx = tiramisu_buffer->get_dim_sizes().size() - i - 1;
@@ -3829,7 +3970,7 @@ Halide::Expr generator::halide_expr_from_tiramisu_expr(const tiramisu::function 
                             // assert(tiramisu_expr.get_access()[i].is_constant() && "Only constant accesses are supported.");
                         }
 
-                        if (tiramisu_buffer->has_constant_extents())
+                        if (constant_shape)
                             index = tiramisu::generator::linearize_access(tiramisu_buffer->get_dim_sizes().size(), shape, tiramisu_expr.get_access());
                         else
                             index = tiramisu::generator::linearize_access(tiramisu_buffer->get_dim_sizes().size(), strides_vector, tiramisu_expr.get_access());
@@ -3837,7 +3978,7 @@ Halide::Expr generator::halide_expr_from_tiramisu_expr(const tiramisu::function 
                     else
                     {
                         DEBUG(10, tiramisu::str_dump("index_expr is NOT empty. Retrieving access indices from index_expr (i.e., retrieving indices adapted to the schedule)."));
-                        if (tiramisu_buffer->has_constant_extents())
+                        if (constant_shape)
                             index = tiramisu::generator::linearize_access(tiramisu_buffer->get_dim_sizes().size(), shape, index_expr[0]);
                         else
                             index = tiramisu::generator::linearize_access(tiramisu_buffer->get_dim_sizes().size(), strides_vector, index_expr[0]);
@@ -4059,14 +4200,19 @@ void function::gen_halide_obj(const std::string &obj_file_name, Halide::Target::
     compile_halide_obj(obj_file_name, target, hw_architecture, gen_python);
 }
 
-void function::compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
-                                  hardware_architecture_t hw_architecture, bool gen_python) const
+void function::validate_codegen_target(const Halide::Target &target,
+                                       hardware_architecture_t backend) const
 {
     if (target.has_unknowns() || (target.bits != 32 && target.bits != 64)) {
         ERROR("AOT requires a known OS, architecture and 32 or 64 bits: " << target.to_string(), true);
     }
     if (target.has_feature(Halide::Target::JIT)) {
         ERROR("AOT cannot use the Halide JIT feature: " << target.to_string(), true);
+    }
+    // The low-level API carries its accelerator choice outside Halide::Target.
+    if (target.arch == Halide::Target::RISCV &&
+        (backend != hardware_architecture_t::arch_cpu || nvcc_compiler)) {
+        ERROR("RISC-V AOT requires the CPU backend without CUDA or FlexNLP.", true);
     }
     if (target.has_feature(Halide::Target::RVV)) {
         if (target.arch != Halide::Target::RISCV) {
@@ -4092,7 +4238,20 @@ void function::compile_halide_obj(const std::string &obj_file_name, const Halide
         ERROR("The linked Halide library does not support " << target.to_string()
               << ". Enable the corresponding backend in both LLVM and Halide.", true);
     }
+    validate_static_buffer_sizes(target);
+    validate_ordered_schedule(target);
+    if (target.has_feature(Halide::Target::RVV))
+        for (const auto &tag : vector_dimensions)
+            if (tag.manual_source && !vector_axis_matches(tag))
+                report_changed_vector_axis(tag.name, tag.level);
+}
 
+void function::compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
+                                  hardware_architecture_t hw_architecture, bool gen_python) const
+{
+    // Low-level callers can generate a statement before choosing an AOT target.
+    validate_codegen_target(target, hw_architecture);
+    validate_generated_schedule(target);
     std::vector<Halide::Argument> fct_arguments;
 
     for (const auto &buf : this->function_arguments)

@@ -24,7 +24,7 @@ void emit_dynamic_update(stages &keep, computation &seed, buffer &output,
         seed.get_data_type() != p_float32 || output.get_elements_type() != p_float32 ||
         output.get_argument_type() != a_output || !target.has_feature(T::StrictFloat) ||
         contract != cell_contract::independent_dense_no_alias ||
-        (blocked && (!register_detail::valid_tile(tile) || !register_detail::vector_target(target))))
+        (blocked && (!register_detail::valid_dynamic_tile(tile) || !register_detail::vector_target(target))))
         throw std::invalid_argument("Expected an ordered independent FP32 update");
 
     for (const char *id : {"complete", "completei", "completek", "completej", "interior",
@@ -37,7 +37,11 @@ void emit_dynamic_update(stages &keep, computation &seed, buffer &output,
     computation *previous = &seed;
     auto append = [&](const std::string &name, const std::vector<var> &axes,
                       expr i, expr j, expr k) -> computation & {
-        keep.emplace_back(new computation(name, axes, update(i, j, k)));
+        expr value = update(i, j, k);
+        if (!value.is_defined() || value.get_data_type() != p_float32)
+            throw std::invalid_argument("Expected a defined FP32 dynamic update");
+        if (previous == &seed) graph_reader::guard_ordered(seed, target);
+        keep.emplace_back(new computation(name, axes, value));
         auto &stage = *keep.back();
         stage.store_in(&output, {i, j});
         previous->then(stage, computation::root);
@@ -46,14 +50,15 @@ void emit_dynamic_update(stages &keep, computation &seed, buffer &output,
     };
     auto plain = [&](const std::string &name, expr i0, expr i1, expr j0, expr j1) {
         var i(name + "i", i0, i1), k(name + "k", 0, depth), j(name + "j", j0, j1);
-        append(name, {i, k, j}, i, j, k);
+        auto &stage = append(name, {i, k, j}, i, j, k);
+        graph_reader::guard_ordered(stage, target);
     };
     if (!blocked) {
         plain("complete", 0, rows, 0, cols);
         return;
     }
     const int lanes = target.natural_vector_size<float>();
-    if (tile.rows < 2 || tile.groups < 2 || lanes != 8)
+    if (lanes != 8)
         throw std::invalid_argument("Dynamic tiles need non-singleton axes and 8 FP32 lanes");
     const int width = tile.groups * lanes;
     var io("blockRow", 0, row_blocks), jo("blockColumn", 0, col_blocks);
@@ -63,9 +68,10 @@ void emit_dynamic_update(stages &keep, computation &seed, buffer &output,
                         io * tile.rows + r, jo * width + g * lanes + v, k);
     // The three outer loops have symbolic bounds. The inner three are
     // rectangular by construction, irrespective of the actual problem size.
-    body.tag_vector_level(v, lanes);
+    graph_reader::guard_vector(body, v, lanes);
     if (tile.unroll_groups) body.tag_unroll_level(g);
     if (tile.unroll_rows) body.tag_unroll_level(r);
+    graph_reader::guard_ordered(body, target);
     // Right excludes the bottom rows. Bottom spans all columns. Each point
     // in the output has one writer and traverses exactly [0, depth).
     const expr full_rows = row_blocks * tile.rows;

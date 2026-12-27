@@ -3,6 +3,7 @@
 // This part has no Halide or Tiramisu dependency. A dispatcher may rank
 // prebuilt kernels after checking their ABI, bounds and runtime contracts.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -49,6 +50,9 @@ struct plan_options {
     tile_resources resources;
     cache_identity identity;
     std::string cached_record;
+    // Nonempty with automatic mode requests the static, region-aware v2
+    // ranking. An empty list preserves v1 decisions and cache identities.
+    std::vector<register_tile> candidates{};
 };
 
 struct tile_estimate {
@@ -75,8 +79,30 @@ struct plan_result {
 
 namespace register_detail {
 
+constexpr int max_tile_elements = 24;
+
 inline bool valid_tile(register_tile t) {
-    return t.rows > 0 && t.rows <= 24 && t.groups > 0 && t.groups <= 24 / t.rows;
+    return t.rows > 0 && t.rows <= max_tile_elements && t.groups > 0 &&
+           t.groups <= max_tile_elements / t.rows;
+}
+
+inline const char *candidate_error(const std::vector<register_tile> &candidates) {
+    if (candidates.empty()) return "empty-candidate-set";
+    unsigned char seen[max_tile_elements + 1][max_tile_elements + 1]{};
+    for (auto t : candidates) {
+        if (!valid_tile(t)) return "invalid-tile";
+        const int flags = unsigned(t.unroll_rows) + 2 * unsigned(t.unroll_groups);
+        auto &mask = seen[t.rows][t.groups];
+        if (mask & (1 << flags)) return "duplicate-tile";
+        mask |= 1 << flags;
+    }
+    return nullptr;
+}
+
+// The symbolic builder emits actual row and group loops, unlike the
+// static builder, which can specialize away singleton loops.
+inline bool valid_dynamic_tile(register_tile t) {
+    return valid_tile(t) && t.rows >= 2 && t.groups >= 2;
 }
 
 inline std::string variant_name(register_tile t) {
@@ -102,29 +128,46 @@ struct rectangle {
     int64_t right() const { return j + int64_t(blocks_j) * groups * width; }
 };
 
+// Two horizontal strips, each containing at most a full tile, whole
+// vector groups, a half vector and a bounded residue. Keep this scratch
+// space local to a decision, so a runtime dispatcher never allocates it.
+struct tile_regions {
+    std::array<rectangle, 8> pieces{};
+    std::size_t count = 0;
+    bool empty() const { return !count; }
+    const rectangle *begin() const { return pieces.data(); }
+    const rectangle *end() const { return begin() + count; }
+};
+
 // Exact mixed-radix decomposition. K is deliberately absent from the
 // partition. Every rectangle executes the entire K range in increasing order.
-inline std::vector<rectangle> partition(int rows, int cols, int lanes, register_tile t) {
-    std::vector<rectangle> result;
+inline tile_regions regions_for(int rows, int cols, int lanes, register_tile t) {
+    tile_regions result;
     if (!valid_tile(t) || !fits_buffer(rows, cols) || lanes < 2 || lanes > 256 ||
         (lanes & (lanes - 1)) != 0) return result;
     const int width = t.groups * lanes;
+    bool valid = true;
+    auto add = [&](rectangle part) {
+        if (result.count == result.pieces.size()) valid = false;
+        else result.pieces[result.count++] = part;
+    };
     auto strip = [&](int i, int blocks, int h) {
         if (!blocks || !h) return;
         if (cols >= width)
-            result.push_back({i, blocks, h, 0, cols / width, t.groups, lanes});
+            add({i, blocks, h, 0, cols / width, t.groups, lanes});
         const int extra = (cols % width) / lanes;
         if (extra)
-            result.push_back({i, blocks, h, cols - cols % width, 1, extra, lanes});
+            add({i, blocks, h, cols - cols % width, 1, extra, lanes});
         int left = cols % lanes;
         if (lanes >= 4 && left >= lanes / 2) {
-            result.push_back({i, blocks, h, cols - left, 1, 1, lanes / 2});
+            add({i, blocks, h, cols - left, 1, 1, lanes / 2});
             left -= lanes / 2;
         }
-        if (left) result.push_back({i, blocks, h, cols - left, 1, 1, left});
+        if (left) add({i, blocks, h, cols - left, 1, 1, left});
     };
     strip(0, rows / t.rows, t.rows);
     strip(rows - rows % t.rows, 1, rows % t.rows);
+    if (!valid) return {};
 
     // Disjoint subsets of a finite box whose areas sum to the box area.
     int64_t area = 0;
@@ -138,22 +181,48 @@ inline std::vector<rectangle> partition(int rows, int cols, int lanes, register_
         }
         area += (r.bottom() - r.i) * (r.right() - r.j);
     }
-    return area == int64_t(rows) * cols ? result : std::vector<rectangle>{};
+    return area == int64_t(rows) * cols ? result : tile_regions{};
 }
 
-inline tile_estimate estimate(int rows, int cols, int depth, int lanes,
-                              register_tile t, const tile_resources &r) {
-    tile_estimate e{variant_name(t), t, 0, 0, 0, ""};
+inline std::vector<rectangle> partition(int rows, int cols, int lanes, register_tile t) {
+    const auto regions = regions_for(rows, cols, lanes, t);
+    return {regions.begin(), regions.end()};
+}
+
+inline int register_use(register_tile t, const tile_resources &r) {
     const int h = t.unroll_rows ? t.rows : 1;
     const int g = t.unroll_groups ? t.groups : 1;
     // Live accumulators, shared input vectors, broadcasts, one mask and two
     // temporaries. Cell-specific loads can be consumed a group at a time.
-    e.registers = r.lmul * (h * g + r.column_reads * g +
-                            r.row_reads + r.cell_reads + 2) + 1;
+    return r.lmul * (h * g + r.column_reads * g + r.row_reads + r.cell_reads + 2) + 1;
+}
+
+// The installed planner retains its detailed, owning diagnostic strings.
+// The arithmetic is shared with the dispatcher, which only needs a score.
+struct tile_cost {
+    int registers = 0;
+    int code_size = 0;
+    int64_t score = 0;
+    const char *rejected = nullptr;
+};
+
+inline tile_cost score_tile(int rows, int cols, int depth, int lanes,
+                            register_tile t, const tile_resources &r, bool specialize = false) {
+    tile_cost e;
+    if (!valid_tile(t) || !valid_resources(r) || depth < 1)
+        return {0, 0, 0, "invalid-shape-width-or-resources"};
+    e.registers = specialize ? 0 : register_use(t, r);
     if (e.registers > r.registers) e.rejected = "register-pressure";
-    const auto regions = partition(rows, cols, lanes, t);
+    const auto regions = regions_for(rows, cols, lanes, t);
     if (regions.empty()) e.rejected = "invalid-partition";
     for (const auto &p : regions) {
+        // A static builder emits one independent body per rectangle. No
+        // accumulators survive across bodies. A symbolic builder may still
+        // need the entire requested tile, even on a short runtime input.
+        const int live = specialize ?
+            register_use({p.height, p.groups, t.unroll_rows, t.unroll_groups}, r) : e.registers;
+        e.registers = std::max(e.registers, live);
+        if (live > r.registers) e.rejected = "register-pressure";
         const int body = (t.unroll_rows ? p.height : 1) *
                          (t.unroll_groups ? p.groups : 1);
         e.code_size += body;
@@ -170,15 +239,36 @@ inline tile_estimate estimate(int rows, int cols, int depth, int lanes,
                               (r.column_reads + r.cell_reads * p.height) *
                               p.groups * p.width);
         const int setup = (32 * accumulators + 80) / depth;
-        const int spill_risk = std::max(0, e.registers - 22);
+        const int spill_risk = std::max(0, live - 22);
         const int footprint = slab > 8192 ? 2 : 0;
         const int tail = p.width == lanes ? 0 : 4;
-        e.score += tiles * (12 + 8 * loads + setup +
+        // In the static search, a rolled loop between K and the vector
+        // update can prevent scalar replacement of the accumulators. Charge
+        // one read/write pair per accumulator with the same transfer weight
+        // as the input loads. Singleton axes materialize no such loop.
+        const bool rolled = (p.height > 1 && !t.unroll_rows) || (p.groups > 1 && !t.unroll_groups);
+        const int traffic = specialize && rolled ? 2 * accumulators : 0;
+        e.score += tiles * (12 + 8 * (loads + traffic) + setup +
                             (12 + spill_risk + footprint + tail) * accumulators);
         e.score += 16 * body;
     }
     if (e.code_size > r.code_budget) e.rejected = "code-size";
     return e;
+}
+
+inline tile_estimate estimate(int rows, int cols, int depth, int lanes,
+                              register_tile t, const tile_resources &r) {
+    const auto e = score_tile(rows, cols, depth, lanes, t, r);
+    return {variant_name(t), t, e.registers, e.code_size, e.score,
+            e.rejected ? e.rejected : ""};
+}
+
+inline int64_t plain_score(int rows, int cols, int lanes, const tile_resources &r) {
+    // One column vector per group, scalar residue, and a row broadcast.
+    // Keeping C in memory in the original loop incurs two transfers per K.
+    const int64_t units = int64_t(rows) * (cols / lanes + cols % lanes);
+    const int reads = r.column_reads + r.cell_reads;
+    return units * (28 + 8 * reads) + int64_t(rows) * (8 * r.row_reads + 4);
 }
 
 inline void select(plan_result &p, const tile_estimate &e, const std::string &why) {
@@ -210,17 +300,55 @@ inline plan_result rank_tiles(int rows, int cols, int depth, int lanes,
                    depth < 2 ? "short-reduction" : "short-columns";
         return p;
     }
-    // One column vector per group, scalar residue, and a row broadcast.
-    // Keeping C in memory in the original loop incurs two transfers per K.
-    const int64_t units = int64_t(rows) * (cols / lanes + cols % lanes);
-    const int reads = r.column_reads + r.cell_reads;
-    const int64_t plain = units * (28 + 8 * reads) + int64_t(rows) * (8 * r.row_reads + 4);
+    const int64_t plain = plain_score(rows, cols, lanes, r);
     p.candidates.push_back({"plain", {0, 0}, 0, 1, plain, ""});
     std::size_t best = 0;
     for (auto tile : {register_tile{4, 2}, register_tile{4, 4}, register_tile{6, 2}}) {
         p.candidates.push_back(estimate(rows, cols, depth, lanes, tile, r));
         const auto &e = p.candidates.back();
         if (e.rejected.empty() && e.score < p.candidates[best].score)
+            best = p.candidates.size() - 1;
+    }
+    select(p, p.candidates[best], best ? "minimum-estimated-work" : "prefer-original");
+    return p;
+}
+
+// Rank an ordered set of static candidates. The original schedule is always
+// available. Its tie wins, followed by the earliest equal-scoring request.
+// A legal v1-shaped tile can have several distinct unrolling policies.
+inline plan_result rank_static_tiles(int rows, int cols, int depth, int lanes,
+                                     const std::vector<register_tile> &candidates,
+                                     const tile_resources &r = {}) {
+    using namespace register_detail;
+    plan_result p;
+    p.version = "ordered-f32-v2";
+    p.lanes = lanes;
+    p.assumptions = "static estimates only; caller checks legality, layout and target";
+    auto invalid = [&](const char *reason) {
+        p.state = decision::invalid;
+        p.reason = reason;
+        p.candidates.clear();
+        return p;
+    };
+    if (rows < 0 || cols < 0 || depth < 0 || lanes < 2 || lanes > 256 ||
+        (lanes & (lanes - 1)) || !valid_resources(r) || (rows && cols && !fits_buffer(rows, cols)))
+        return invalid("invalid-shape-width-or-resources");
+    if (auto reason = candidate_error(candidates)) return invalid(reason);
+    if (!rows || !cols || depth < 2 || cols < lanes) {
+        p.reason = !rows || !cols ? "empty-output" :
+                   depth < 2 ? "short-reduction" : "short-columns";
+        return p;
+    }
+    p.candidates.push_back({"plain", {0,0}, 0, 1, plain_score(rows, cols, lanes, r), ""});
+    std::size_t best = 0;
+    for (auto t : candidates) {
+        const auto cost = score_tile(rows, cols, depth, lanes, t, r, true);
+        auto name = variant_name(t);
+        if (!t.unroll_rows) name += "-loop-r";
+        if (!t.unroll_groups) name += "-loop-g";
+        p.candidates.push_back({name, t, cost.registers, cost.code_size, cost.score,
+                                cost.rejected ? cost.rejected : ""});
+        if (!cost.rejected && cost.score < p.candidates[best].score)
             best = p.candidates.size() - 1;
     }
     select(p, p.candidates[best], best ? "minimum-estimated-work" : "prefer-original");

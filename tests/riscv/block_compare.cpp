@@ -24,8 +24,11 @@ using Halide::Runtime::Buffer;
 using Kernel = int (*)(halide_buffer_t *, halide_buffer_t *, halide_buffer_t *);
 
 #ifdef BLOCK_SELECTION
-// Generated declarations and immutable shape / plan table for select-v1.
+// Generated declarations and immutable shape / plan table.
 #include "selection.inc"
+#ifndef BLOCK_SELECTION_SCHEMA
+#define BLOCK_SELECTION_SCHEMA "select-v1"
+#endif
 namespace {
 #else
 #define VARIANTS(F, S) F(S, plain) F(S, tiled) F(S, unrolled) F(S, r4g2) F(S, r4g4) F(S, r6g2)
@@ -201,20 +204,17 @@ bool eligible(int cpu) {
 // in consecutive positions and each kernel visits each position once.
 constexpr int rounds = 24, calls = 16;
 int order(int r, int p) {
-#ifdef BLOCK_SELECTION
-    constexpr int offsets[] = {0, 1, 7, 2, 6, 3, 5, 4};
-#else
-    constexpr int offsets[] = {0, 1, 5, 2, 4, 3};
-#endif
-    static_assert(sizeof(offsets) / sizeof(int) == variants && rounds % variants == 0);
-    return (r + offsets[p]) % variants;
+    static_assert(variants % 2 == 0 && rounds % variants == 0);
+    const int offset = p % 2 ? (p + 1) / 2 : variants - p / 2;
+    return (r + offset) % variants;
 }
 
 int measure(int cpu) {
     using Clock = std::chrono::steady_clock;
 #ifdef BLOCK_SELECTION
     const auto run_id = std::to_string(getpid()) + "-" +
-        std::to_string(Clock::now().time_since_epoch().count());
+        std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count());
 #endif
     constexpr int count = sizeof(shapes) / sizeof(shapes[0]);
     long long elapsed[count][rounds][variants]{};
@@ -260,7 +260,7 @@ int measure(int cpu) {
         const Shape &s = shapes[i];
         for (int r = 0; r < rounds; ++r) for (int p = 0; p < variants; ++p)
 #ifdef BLOCK_SELECTION
-            std::printf("select-v1,%s,%s,%s,%d,256,%s,%s,%s,%d,%d,%d,%s,%d,%d,%s,%d,%lld\n",
+            std::printf(BLOCK_SELECTION_SCHEMA ",%s,%s,%s,%d,256,%s,%s,%s,%d,%d,%d,%s,%d,%d,%s,%d,%lld\n",
                         BLOCK_COMMIT, plans_digest, run_id.c_str(), cpu, uts.release,
                         governor.c_str(), s.name, s.m, s.n, s.k, s.choice,
 #else

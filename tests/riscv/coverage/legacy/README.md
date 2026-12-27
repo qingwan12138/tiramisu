@@ -62,3 +62,30 @@ timeout, wrong ABI or incomplete suite fails the job. After verifying the
 release and its manifest, run `bash legacy/run.sh` in the extracted board
 directory on RV64GC Linux. The program requires Bash, grep and timeout.
 The package never records or uploads hardware results.
+
+## X100 retargeting
+
+`bash tests/riscv/extensions.sh legacy legacy-x100` adds a third target to
+the frozen set without modifying the v1 inventory. Each X100 generator
+retains the source computation and schedule, including partial tiles and
+explicit integer vector widths. Both the high-level generator and the
+low-level object emitter receive a typed X100 target with NoRuntime. A
+single separately generated RV64GC object supplies the Halide runtime.
+The standalone driver is compiled for RV64GC without LTO.
+
+For every executable, check LP64D, RVV 1.0, Zvl256b, the runtime definition,
+and scalar startup and main. With V off or VLEN 128, require exit 77 before
+the first call. At VLEN 256 and 512 require every AOT call and comparison.
+`instructions.csv` separates static vector instruction counts from the
+distinct PCs translated by QEMU at VLEN 256. Each count separates vector
+setup from other instructions. Match the generated symbols and parallel
+closures to the linked program, excluding the runtime and metadata. The
+entry must be translated at 256 and none of these ranges may be translated
+with V off or at 128. Check that cases 68, 72, 89 and 143 reach RVV bodies.
+Other cases can legally scalarize. This is translation coverage on a fixed
+input, without execution frequencies or a hardware speed estimate.
+
+After verifying the application kit and its manifest, run
+`taskset -c "$CPU" bash legacy-x100/run.sh` on an eligible X100. The board
+runner requires exactly one VLEN 256 observation per process and the same
+149 cases, 150 successful calls and 162 comparisons as the scalar suite.

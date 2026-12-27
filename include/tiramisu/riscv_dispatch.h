@@ -2,14 +2,17 @@
 
 #include "riscv_runtime.h"
 #include "schedule/register_plan.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace tiramisu {
@@ -38,6 +41,59 @@ struct dynamic_domain {
     int64_t rows, cols, depth;
 };
 
+// Describes the RVV bodies in one application, never a cache of CPU state.
+// The scalar body is mandatory and implicit. The caller owns the matching
+// kernel table and supplies a callback that maps all four fields of a tile
+// to its linked body. A catalog alone proves neither ISA nor independence.
+class dynamic_variants {
+    using tile = schedule::register_tile;
+    using list = std::vector<tile>;
+    inline static constexpr std::array<tile, 3> defaults{{{4,2}, {4,4}, {6,2}}};
+    std::shared_ptr<const list> custom;
+
+    static bool same(tile a, tile b) {
+        return a.rows == b.rows && a.groups == b.groups &&
+               a.unroll_rows == b.unroll_rows && a.unroll_groups == b.unroll_groups;
+    }
+
+public:
+    // The old API and its candidate order remain the default. only({})
+    // describes a scalar-only application. Allocate a custom list once,
+    // before dispatch; prepared options retain an immutable, owning copy.
+    dynamic_variants() = default;
+    // Intentionally copy even from an rvalue. Moving the shared pointer
+    // alone would give a moved-from scalar-only catalog the default tiles.
+    dynamic_variants(const dynamic_variants &) noexcept = default;
+    dynamic_variants &operator=(const dynamic_variants &) noexcept = default;
+    static dynamic_variants only(const list &requested) {
+        // A moved vector can retain aliases into its original allocation.
+        // Keep accepted keys private so preparation cannot be invalidated.
+        auto linked = requested;
+        for (auto t : linked)
+            if (!schedule::register_detail::valid_dynamic_tile(t))
+                throw std::invalid_argument("Invalid dynamic tile");
+        // Canonical ordering breaks ties independently of link order.
+        std::sort(linked.begin(), linked.end(), [](tile a, tile b) {
+            if (a.rows != b.rows) return a.rows < b.rows;
+            if (a.groups != b.groups) return a.groups < b.groups;
+            if (a.unroll_rows != b.unroll_rows) return a.unroll_rows;
+            return a.unroll_groups > b.unroll_groups;
+        });
+        if (std::adjacent_find(linked.begin(), linked.end(), same) != linked.end())
+            throw std::invalid_argument("Duplicate dynamic tile");
+        dynamic_variants result;
+        result.custom = std::make_shared<const list>(std::move(linked));
+        return result;
+    }
+    std::size_t size() const { return custom ? custom->size() : defaults.size(); }
+    tile at(std::size_t i) const { return custom ? custom->at(i) : defaults.at(i); }
+    bool contains(tile candidate) const {
+        for (std::size_t i = 0; i < size(); ++i)
+            if (same(at(i), candidate)) return true;
+        return false;
+    }
+};
+
 struct dynamic_options {
     schedule::policy mode = schedule::policy::original;
     schedule::register_tile tile{4, 2};
@@ -46,6 +102,22 @@ struct dynamic_options {
     // Number of distinct input streams and target budgets. This is a
     // cost hint, independent of the safety contract and view checks.
     schedule::tile_resources resources;
+};
+
+// Keep the original five-field aggregate, including its constexpr and
+// trivial-copy properties, independent of the owning catalog. A linked
+// request cannot be sliced or implicitly sent through the legacy API.
+struct linked_dynamic_options {
+    schedule::policy mode;
+    schedule::register_tile tile;
+    schedule::cell_contract contract;
+    bool reads_initial_output;
+    schedule::tile_resources resources;
+    const dynamic_variants linked;
+
+    explicit linked_dynamic_options(const dynamic_variants &catalog, const dynamic_options &base = {})
+        : mode(base.mode), tile(base.tile), contract(base.contract),
+          reads_initial_output(base.reads_initial_output), resources(base.resources), linked(catalog) {}
 };
 
 struct dynamic_result {
@@ -128,56 +200,63 @@ inline void copy(matrix_view v, float *compact, bool gather) {
 }
 
 inline bool prebuilt(schedule::register_tile t) {
-    return t.unroll_groups && t.unroll_rows &&
-           ((t.rows == 4 && (t.groups == 2 || t.groups == 4)) ||
-            (t.rows == 6 && t.groups == 2));
+    return dynamic_variants{}.contains(t);
+}
+
+// A symbolic kernel always contains one interior body and two bounded
+// strip loops, even when the current shape has no residual elements.
+inline bool within_budget(schedule::register_tile t, const schedule::tile_resources &r) {
+    const int bodies = (t.unroll_rows ? t.rows : 1) * (t.unroll_groups ? t.groups : 1);
+    return bodies + 2 <= r.code_budget &&
+           schedule::register_detail::register_use(t, r) <= r.registers;
 }
 
 // Static plans also handle shapes consisting entirely of strips. This
 // symbolic builder needs at least one complete tile in both dimensions.
-inline schedule::register_tile complete_tile(int m, int n, int k,
-                                             const schedule::tile_resources &resources = {}) {
-    const auto choice = schedule::rank_tiles(m, n, k, 8, resources);
+template<bool Linked>
+inline schedule::register_tile choose_tile(int m, int n, int k,
+                                           const schedule::tile_resources &resources,
+                                           const dynamic_variants &linked) {
+    using namespace schedule::register_detail;
     schedule::register_tile tile{0, 0};
-    int64_t best = std::numeric_limits<int64_t>::max();
-    for (const auto &e : choice.candidates) {
-        if (!e.rejected.empty() || e.score >= best) continue;
-        if (e.variant == "plain" || (prebuilt(e.tile) && m >= e.tile.rows && n >= 8*e.tile.groups)) {
+    if (!valid_resources(resources) || !fits_buffer(m,n) || k < 2 ||
+        m < 2 || n < 16 || !linked.size()) return tile;
+    int64_t best = plain_score(m,n,8,resources);
+    // The original automatic API uses static code-size estimates. The
+    // linked API charges the two emitted strip loops via within_budget.
+    auto model = resources;
+    if (Linked) model.code_budget = std::numeric_limits<int>::max();
+    for (std::size_t i = 0; i < linked.size(); ++i) {
+        const auto t = linked.at(i);
+        if (m < t.rows || n < 8*t.groups || (Linked && !within_budget(t, resources))) continue;
+        const auto e = score_tile(m,n,k,8,t,model);
+        if (!e.rejected && e.score < best) {
             best = e.score;
-            tile = e.tile;
+            tile = t;
         }
     }
     return tile;
 }
 
-}  // namespace dispatch_detail
+inline schedule::register_tile complete_tile(int m, int n, int k,
+                                             const schedule::tile_resources &resources = {}) {
+    return choose_tile<false>(m,n,k,resources,{});
+}
 
-// For a repeated shape, hoist only the cost calculation. The result is
-// ordinary scalar or explicit-tile policy, never a cached pointer, VLEN,
-// address range or permission. Pass it to dispatch_2d on every call.
-// Prepare again when the shape or policy changes. A stale preference
-// is still subject to the actual complete-tile and safety checks.
-inline dynamic_options preselect_dynamic(dynamic_domain d, dynamic_options options) {
+template<bool Linked, class Options>
+inline void prepare(dynamic_domain d, Options &options, const dynamic_variants &linked) {
     if (!dispatch_detail::valid_shape(d.rows, d.cols) || d.depth < 0 || d.depth > INT32_MAX ||
         options.mode != schedule::policy::automatic ||
         !schedule::register_detail::valid_resources(options.resources))
         throw std::invalid_argument("Expected bounded dimensions and automatic policy");
-    options.tile = dispatch_detail::complete_tile(int(d.rows), int(d.cols), int(d.depth), options.resources);
+    options.tile = choose_tile<Linked>(int(d.rows),int(d.cols),int(d.depth),options.resources,linked);
     options.mode = options.tile.rows ? schedule::policy::explicit_tile : schedule::policy::original;
-    return options;
 }
 
-// Call a dense implementation once. No probe on an original-policy path.
-// A dynamic tile implementation must cover both tails and all K, just as the
-// scalar callback does. Only vector_tiles may call an RVV object. The callback
-// takes (const dynamic_result &, array<const float *, N>, float *). It returns
-// an int status. An error after starting it is never retried in place.
-// The caller must match the operand projections, initial-value contract,
-// AOT variants and loop semantics. Pin to compatible CPUs before dispatch.
-template<std::size_t N, class Call>
-dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_input, N> &inputs,
-                           matrix_view output, dynamic_options options, Call call) {
-    using namespace dispatch_detail;
+template<bool Linked, std::size_t N, class Options, class Call>
+dynamic_result invoke_2d(dynamic_domain domain, const std::array<projected_input, N> &inputs,
+                         matrix_view output, const Options &options, const dynamic_variants &linked,
+                         Call &call) {
     using schedule::policy;
     dynamic_result result;
     if (domain.depth < 0 || domain.depth > INT32_MAX ||
@@ -185,9 +264,14 @@ dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_inp
         !valid_shape(domain.rows, domain.cols)) return result;
     if ((options.mode != policy::original && options.mode != policy::automatic &&
          options.mode != policy::explicit_tile) ||
-        (options.mode == policy::explicit_tile && !prebuilt(options.tile)) ||
-        (options.mode == policy::automatic && !schedule::register_detail::valid_resources(options.resources))) {
+        (options.mode == policy::explicit_tile && !schedule::register_detail::valid_dynamic_tile(options.tile)) ||
+        ((options.mode == policy::automatic || (Linked && options.mode == policy::explicit_tile)) &&
+         !schedule::register_detail::valid_resources(options.resources))) {
         result.reason = "invalid-policy-or-tile";
+        return result;
+    }
+    if (options.mode == policy::explicit_tile && !linked.contains(options.tile)) {
+        result.reason = Linked ? "tile-not-linked" : "invalid-policy-or-tile";
         return result;
     }
     for (const auto &op : inputs) {
@@ -235,18 +319,17 @@ dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_inp
             result.reason = "short-reduction";
         } else if (!aligned) {
             result.reason = "unaligned-origin";
+        } else if (!linked.size()) {
+            result.reason = "no-linked-tiles";
         } else {
             auto tile = options.tile;
-            if (options.mode == policy::automatic) {
-                try {
-                    tile = complete_tile(int(domain.rows), int(domain.cols), int(domain.depth),
-                                         options.resources);
-                } catch (const std::bad_alloc &) {
-                    return {dynamic_path::invalid, "ranking-allocation", -ENOMEM};
-                }
-            }
-            if (!prebuilt(tile) || domain.rows < tile.rows || domain.cols < tile.groups * 8) {
+            if (options.mode == policy::automatic)
+                tile = choose_tile<Linked>(int(domain.rows), int(domain.cols), int(domain.depth),
+                                           options.resources, linked);
+            if (!tile.rows || domain.rows < tile.rows || domain.cols < tile.groups * 8) {
                 result.reason = "no-complete-tile";
+            } else if (Linked && !within_budget(tile, options.resources)) {
+                result.reason = "tile-resource-limit";
             } else if ((result.vlen_bits = rvv_bits()) < 256) {
                 result.reason = "thread-vector-unavailable";
             } else {
@@ -287,6 +370,43 @@ dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_inp
     if (result.status) result.reason = "implementation-failed";
     else if (pack) copy(output, dest, false);
     return result;
+}
+
+}  // namespace dispatch_detail
+
+// Hoist only the cost calculation. Prepare again when the domain, policy
+// or available variants change. No pointer, CPU state or permission is cached.
+inline dynamic_options preselect_dynamic(dynamic_domain d, dynamic_options options) {
+    dispatch_detail::prepare<false>(d,options,{});
+    return options;
+}
+
+inline linked_dynamic_options preselect_linked_dynamic(dynamic_domain d,
+                                                      const linked_dynamic_options &options) {
+    auto prepared = options;
+    dispatch_detail::prepare<true>(d,prepared,prepared.linked);
+    return prepared;
+}
+
+// Call a dense implementation once. No probe on an original-policy path.
+// A dynamic tile implementation must cover both tails and all K, just as the
+// scalar callback does. Only vector_tiles may call an RVV object. The callback
+// takes (const dynamic_result &, array<const float *, N>, float *). It returns
+// an int status. An error after starting it is never retried in place.
+// The caller must match the operand projections, initial-value contract,
+// AOT variants and loop semantics. Pin to compatible CPUs before dispatch.
+template<std::size_t N, class Call>
+dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_input, N> &inputs,
+                           matrix_view output, dynamic_options options, Call call) {
+    return dispatch_detail::invoke_2d<false>(domain,inputs,output,options,{},call);
+}
+
+// Take the immutable snapshot by reference. No registry or callback copies
+// are needed on repeated calls with linked or preselected options.
+template<std::size_t N, class Call>
+dynamic_result dispatch_linked_2d(dynamic_domain domain, const std::array<projected_input, N> &inputs,
+                                  matrix_view output, const linked_dynamic_options &options, Call &&call) {
+    return dispatch_detail::invoke_2d<true>(domain,inputs,output,options,options.linked,call);
 }
 
 }  // namespace runtime

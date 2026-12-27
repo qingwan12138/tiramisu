@@ -52,8 +52,10 @@ rc=0
 for module; do
     case "$module" in
         legacy) build=(python3 -I -B "$src/coverage/legacy/run.py") ;;
+        legacy-x100) build=(python3 -I -B "$src/coverage/legacy/run.py" --x100) ;;
+        large) build=(bash "$src/large/package.sh") ;;
         matrix) build=(bash "$src/coverage/matrix/build.sh") ;;
-        planner|parallel|selection|dispatch) build=(bash "$src/$module/build.sh") ;;
+        planner|parallel|selection|dispatch|ordered-output|team) build=(bash "$src/$module/build.sh") ;;
         *) echo "Unknown module: $module" >&2; exit 2 ;;
     esac
     out=$stage/$module

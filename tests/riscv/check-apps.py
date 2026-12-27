@@ -12,22 +12,47 @@ import tarfile
 
 REQUIRED = {
     "matrix": {"matrix", "run.sh", "SHA256SUMS", "build-info.txt", "cases.csv"},
-    "planner": {"check_planner"},
+    "planner": {"check_planner", "check_ordered", "check_search"},
     "parallel": {"parallel_gemm", "parallel_audit", "driver-inputs.txt", "report-parallel.py",
                  "verify-log.py", "build-info.txt"},
+    "team": {"check_team", "driver-inputs.txt", "report-team.py", "README.md",
+             "build-info.txt", "SHA256SUMS"},
     "dispatch": {"check_dynamic", "bench_dynamic", "driver-inputs.txt", "profiles.csv", "report-dynamic.py"},
     "selection": {"select_compare", "plans.csv", "shapes.csv", "report-select.py"},
     "legacy": {"run.sh", "expected.txt"},
+    "legacy-x100": {"run.sh", "expected.txt", "x100.txt"},
+    "large": {"wide_rv64", "wide_x100"},
+    "ordered-output": {"check_ordered_output"},
 }
 EVIDENCE = {
     "matrix": ("cases.csv", "summary.csv", "results.csv", "objects.csv"),
-    "planner": ("verified/checked_reduction.o", "verified/checked_reduction.elf"),
+    "planner": ("verified/checked_reduction.o", "verified/checked_reduction.elf",
+                "verified/search-aot/checked_reduction.o", "verified/ordered-base/ordered_cells.o"),
     "parallel": ("0.log", "128.log", "256.log", "512.log", "driver.o", "parallel_audit.o"),
-    "dispatch": ("0.log", "128.log", "256.log", "512.log", "cost-256.csv", "cost-512.csv", "driver.o"),
+    "team": ("0.log", "128.log", "256.log", "512.log", "driver.o", "driver.o.elf",
+             "symbols.txt", "translated.log", "board-symbols.txt", "runtime.txt"),
+    "dispatch": ("0.log", "128.log", "256.log", "512.log", "cost-256.csv", "cost-512.csv", "driver.o",
+                 "extended-0.log", "extended-128.log", "extended-256.log", "extended-512.log"),
     "selection": ("plans.csv", "code.csv", "256.log", "512.log"),
     "legacy": ("cpu-v1.csv", "results.csv"),
+    "legacy-x100": ("cpu-v1.csv", "results.csv", "instructions.csv", "runtime.elf",
+                    "runtime.o", "runtime.txt", "x100/68/reached.trace", "x100/72/reached.trace",
+                    "x100/89/reached.trace", "x100/143/reached.trace"),
+    "large": ("rv64.elf", "x100.elf", "rv64.ir", "x100.ir", "rv64.asm", "x100.asm",
+              "symbolic-rv64.ir", "symbolic-x100.ir", "folded-rv64.ir", "folded-x100.ir",
+              "past-rv64.ir", "past-x100.ir", "quotient-rv64.ir", "quotient-x100.ir",
+              "muldiv-rv64.ir", "muldiv-x100.ir", "remainder-rv64.ir", "remainder-x100.ir",
+              "negativeq-rv64.ir", "negativeq-x100.ir",
+              "extent.log", "stride.log", "output-stride.log", "small-limit.log", "bytes.log",
+              "shift-stride.log", "negative.log", "floating.log", "folded-limit.log", "folded-extent.log"),
+    "ordered-output": ("verified/cases.txt", "verified/host.log", "verified/rv64-0.log",
+                       "verified/rv64-128.log", "verified/x100-256.log", "verified/x100-512.log",
+                       "verified/gemv.trace"),
 }
-EXECUTABLES = {"matrix/matrix", "planner/check_planner", "dispatch/check_dynamic", "dispatch/bench_dynamic",
+EXECUTABLES = {"matrix/matrix", "planner/check_planner", "planner/check_ordered", "planner/check_search",
+               "large/wide_rv64", "team/check_team",
+               "large/wide_x100", "ordered-output/check_ordered_output",
+               "dispatch/check_dynamic", "dispatch/bench_dynamic",
                "parallel/parallel_gemm", "parallel/parallel_audit", "selection/select_compare"}
 # Frozen inputs. The legacy digest covers all IDs and both expected counts
 # written by coverage/legacy/run.py, including additional output checks.
@@ -80,11 +105,13 @@ def check_elf(name, head, size, mode):
 def inventory(path, evidence=False):
     hashes, files, members = {}, {}, set()
     keep = {"SHA256SUMS", "build-info.txt", "legacy/expected.txt", "matrix/SHA256SUMS",
+            "legacy-x100/expected.txt", "legacy-x100/x100.txt",
             "parallel/build-info.txt", "parallel/driver-inputs.txt", "matrix/build-info.txt"}
     if evidence:
         keep.update(mod + ".log" for mod in REQUIRED)
     else:
-        keep.update(("parallel/parallel_gemm", "selection/select_compare",
+        keep.update(("parallel/parallel_gemm", "selection/select_compare", "team/check_team",
+                     "team/build-info.txt", "team/driver-inputs.txt", "team/SHA256SUMS",
                      "dispatch/bench_dynamic", "dispatch/driver-inputs.txt", "dispatch/profiles.csv"))
     # Use LZMAFile's bounded reads and visit the members in archive order.
     # No extraction directory or in-memory copy of the legacy suite is needed.
@@ -102,7 +129,8 @@ def inventory(path, evidence=False):
                 require(entry.size > 0, f"empty file {name}")
             with archive.extractfile(entry) as f:
                 prefix = b""
-                if not evidence and (name in EXECUTABLES or name.startswith("legacy/test_")):
+                if not evidence and (name in EXECUTABLES or
+                                     name.startswith(("legacy/test_", "legacy-x100/test_"))):
                     prefix = f.read(64)
                     check_elf(name, prefix, entry.size, entry.mode)
                 if name in keep:
@@ -129,6 +157,12 @@ def check_evidence(modules, hashes, files):
         for name in EVIDENCE[mod]:
             key = mod + "/" + name
             require(key in hashes and hashes[key] != sha256(b"").hexdigest(), f"missing or empty {key}")
+    if "dispatch" in modules:
+        for label, bits in (("host", 0), ("0", 0), ("128", 128), ("256", 256), ("512", 512)):
+            calls, vectors = (168 if not bits else 232), (104 if bits >= 256 else 0)
+            line = f"PASS threads VLEN={bits} calls={calls} vector={vectors}\n"
+            key = f"dispatch/threads-{label}.log"
+            require(hashes.get(key) == sha256(line.encode("ascii")).hexdigest(), f"invalid {key}")
 
 
 def embedded(files, path, *ids):
@@ -137,26 +171,40 @@ def embedded(files, path, *ids):
         require(value.encode("ascii") + b"\0" in files[path], f"mismatched embedded identity in {path}")
 
 
-def check_parallel(commit, hashes, files):
-    build = files["parallel/build-info.txt"].decode().splitlines()
-    inputs = files["parallel/driver-inputs.txt"].decode().splitlines()
+def check_parallel(commit, hashes, files, module):
+    prefix = module + "/"
+    build = files[prefix + "build-info.txt"].decode().splitlines()
+    inputs = files[prefix + "driver-inputs.txt"].decode().splitlines()
     require(len(inputs) > 2 and inputs[0] == "Tiramisu " + commit and
             re.fullmatch(r"X100-SHA256SUMS [0-9a-f]{64}", inputs[1]) and
+            [line for line in inputs if line.startswith("X100-SHA256SUMS ")] == [inputs[1]] and
             [line for line in build if line.startswith("X100-SHA256SUMS ")] == [inputs[1]],
-            "wrong parallel driver revision or kit")
-    expected = {"driver.o", "inner/gemm_plain_scalar.o", "inner/gemm_wide_plain_scalar.o",
-                "inner/gemm_wide_plain_rvv.o"}
+            "wrong " + module + " driver revision or kit")
+    common = {"inner/gemm_plain_scalar.o", "inner/gemm_wide_plain_scalar.o",
+              "inner/gemm_wide_plain_rvv.o"}
+    expected = common | {"driver.o"}
 
     def records(lines):
         return manifest("\n".join(line for line in lines if re.match(r"^[a-f0-9]{64}  ", line)).encode())
 
     objects = records(inputs)
     info = records(build)
-    require(objects.keys() == expected and all(info.get(k) == v for k, v in objects.items()),
-            "wrong parallel driver objects")
-    for name in ("parallel_gemm", "parallel_audit", "driver-inputs.txt"):
-        require(info.get(name) == hashes["parallel/" + name], "wrong parallel identity")
-    embedded(files, "parallel/parallel_gemm", commit, inputs[1].split()[1], hashes["parallel/driver-inputs.txt"])
+    if module == "team":
+        driver, extra = "check_team", "report-team.py"
+        expected.update(("riscv_runtime.h", "riscv_parallel.h", "riscv_team.h", "check.cpp",
+                         "workload.h", "measure.h", extra, "coverage/matrix/guard.h"))
+        require(objects.get(extra) == hashes[prefix + extra] and
+                manifest(files[prefix + "SHA256SUMS"]) ==
+                {k: hashes[prefix + k] for k in REQUIRED[module] - {"SHA256SUMS"}},
+                "wrong team reporter or manifest")
+    else:
+        driver, extra = "parallel_gemm", "parallel_audit"
+        require(all(info.get(k) == v for k, v in objects.items()), "wrong parallel driver objects")
+    require(objects.keys() == expected, "incomplete " + module + " driver inputs")
+    for name in (driver, extra, "driver-inputs.txt"):
+        require(info.get(name) == hashes[prefix + name], "wrong " + module + " identity")
+    embedded(files, prefix + driver, commit, inputs[1].split()[1], hashes[prefix + "driver-inputs.txt"])
+    return inputs[1], {k: objects[k] for k in common}
 
 
 def dynamic_profiles(data):
@@ -183,19 +231,28 @@ def check_metadata(commit, modules, evidence, hashes, files):
             key = f"{mod}/build-info.txt"
             if key in files:
                 require(files[key].decode().splitlines()[0] == header[0], "mixed kit")
-        if "legacy" in modules:
-            require(hashes["legacy/expected.txt"] == LEGACY_EXPECTED, "changed legacy expectations")
-            cases = [line.split()[0] for line in files["legacy/expected.txt"].decode().splitlines()]
-            require({"legacy/test_" + key for key in cases} ==
-                    {k for k in hashes if k.startswith("legacy/test_")}, "legacy inventory")
+        for mod in {"legacy", "legacy-x100"}.intersection(modules):
+            key = mod + "/expected.txt"
+            require(hashes[key] == LEGACY_EXPECTED, "changed legacy expectations")
+            cases = [line.split()[0] for line in files[key].decode().splitlines()]
+            require({mod + "/test_" + case for case in cases} ==
+                    {k for k in hashes if k.startswith(mod + "/test_")}, mod + " inventory")
+        if "legacy-x100" in modules:
+            require(files["legacy-x100/x100.txt"] == b"RVV 1.0 Zvl256b\n", "wrong legacy target")
+        if "legacy" in modules and "legacy-x100" in modules:
+            for key in cases:
+                require(hashes["legacy/test_" + key] != hashes["legacy-x100/test_" + key],
+                        "identical cross-target binary " + key)
         if "matrix" in modules:
             expected = manifest(files["matrix/SHA256SUMS"])
             require(expected == {k: hashes["matrix/" + k] for k in REQUIRED["matrix"] - {"SHA256SUMS"}}
                     and expected["cases.csv"] == MATRIX_CASES and
                     files["matrix/build-info.txt"].decode().splitlines()[1] == "matrix-v1 " + MATRIX_CASES,
                     "wrong or incomplete matrix kit")
-        if "parallel" in modules:
-            check_parallel(commit, hashes, files)
+        identities = [check_parallel(commit, hashes, files, mod)
+                      for mod in ("parallel", "team") if mod in modules]
+        if len(identities) == 2:
+            require(identities[0] == identities[1], "parallel and team used different kernels")
         if "dispatch" in modules:
             inputs = files["dispatch/driver-inputs.txt"].decode().splitlines()
             require(inputs[0] == "Tiramisu " + commit, "wrong dynamic driver revision")
@@ -239,6 +296,15 @@ def self_test():
                           {**evidence, "planner.log": bad})
     test.assertRaises(ValueError, check_metadata, "b" * 40, ["planner"], True, evidence, evidence)
     test.assertRaises(ValueError, check_metadata, sha, ["planner", "planner"], True, evidence, evidence)
+    dispatch = {"dispatch.log": b"Application dispatch exit 0\n"}
+    dispatch.update({"dispatch/" + k: "e" * 64 for k in EVIDENCE["dispatch"]})
+    test.assertRaises(ValueError, check_evidence, ["dispatch"], dispatch, dispatch)
+    for label, bits in (("host", 0), ("0", 0), ("128", 128), ("256", 256), ("512", 512)):
+        row = f"PASS threads VLEN={bits} calls={232 if bits else 168} vector={104 if bits>=256 else 0}\n"
+        dispatch[f"dispatch/threads-{label}.log"] = sha256(row.encode("ascii")).hexdigest()
+    check_evidence(["dispatch"], dispatch, dispatch)
+    dispatch["dispatch/threads-256.log"] = dispatch["dispatch/threads-128.log"]
+    test.assertRaises(ValueError, check_evidence, ["dispatch"], dispatch, dispatch)
     for bad in ("../a", "./../a", "dir//a", "/tmp/file", "dir/./a"):
         test.assertRaises(ValueError, normalize, bad)
     test.assertRaises(ValueError, manifest, (b"c" * 64 + b"  ./file\n") * 2)
@@ -269,6 +335,28 @@ def self_test():
     for bad in (b"", "".join(rows[1:]).encode()):
         matrix["matrix/SHA256SUMS"] = bad
         test.assertRaises(ValueError, check_metadata, sha, ["matrix"], False, hashes, matrix)
+    kit = b"X100-SHA256SUMS " + b"1"*64 + b"\n"
+    revision = b"Tiramisu " + sha.encode() + b"\n"
+    inputs = revision + kit + b"".join(b"2"*64 + b"  " + name.encode() + b"\n" for name in (
+        "driver.o", "inner/gemm_plain_scalar.o", "inner/gemm_wide_plain_scalar.o",
+        "inner/gemm_wide_plain_rvv.o", "riscv_runtime.h", "riscv_parallel.h", "riscv_team.h",
+        "check.cpp", "measure.h", "workload.h", "report-team.py", "coverage/matrix/guard.h"))
+    driver_id = sha256(inputs).hexdigest()
+    ids = {"driver-inputs.txt": driver_id, "check_team": "3"*64, "report-team.py": "2"*64}
+    build = revision + kit + "".join(f"{v}  {k}\n" for k, v in ids.items()).encode()
+    ids.update({"README.md": "4"*64, "build-info.txt": sha256(build).hexdigest()})
+    team = {"build-info.txt": header.replace(b"planner", b"team"),
+            "team/driver-inputs.txt": inputs, "team/build-info.txt": build,
+            "team/SHA256SUMS": "".join(f"{v}  {k}\n" for k, v in ids.items()).encode(),
+            "team/check_team": (sha + "\0" + "1"*64 + "\0" + driver_id + "\0").encode()}
+    hashes = {"team/" + k: v for k, v in ids.items()}
+    hashes["team/SHA256SUMS"] = sha256(team["team/SHA256SUMS"]).hexdigest()
+    check_metadata(sha, ["team"], False, hashes, team)
+    for key, bad in (("driver-inputs.txt", inputs.replace(b"driver.o", b"unrelated.o")),
+                     ("build-info.txt", build.replace(kit, b"")), ("check_team", b"x"),
+                     ("SHA256SUMS", b""), ("driver-inputs.txt", inputs.replace(kit, kit * 2))):
+        test.assertRaises(ValueError, check_metadata, sha, ["team"], False, hashes,
+                          {**team, "team/" + key: bad})
     print("PASS: application identities, manifests, ELF headers and module status")
 
 

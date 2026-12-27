@@ -1,4 +1,5 @@
 #include "example.h"
+#include "extended.h"
 
 namespace {
 int hits[3][4]{};
@@ -135,9 +136,13 @@ void negative() {
 }
 }  // namespace
 
-int main() try {
+int main(int argc, char **argv) try {
+    const bool extra = argc == 2 && !std::strcmp(argv[1], "--extended");
+    if (argc != 1 && !extra) return 2;
     const unsigned bits = rvv_bits();
     negative();
+    extended::run(bits, extra);
+    if (extra) return 0;
     constexpr Layout dense{0,0,1};
     const Trial trials[] = {
         {0,11,3,dense}, {4,0,6,dense}, {4,16,0,dense}, {8,32,1,dense},

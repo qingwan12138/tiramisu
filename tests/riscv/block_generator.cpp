@@ -1,5 +1,7 @@
 #include <iostream>
 #include <regex>
+#include <utility>
+#include <vector>
 #include "register_block.h"
 
 using namespace tiramisu;
@@ -7,9 +9,11 @@ using namespace tiramisu;
 // NAME M N K MODE. The symbol never controls scheduling. The register-tile
 // parameters are read from MODE, e.g. r4g2 for four rows and two vector groups.
 int main(int argc, char **argv) try {
-    const bool checked = argc == 7 && std::string(argv[6]) == "--checked";
+    const bool checked = argc >= 7 && std::string(argv[6]) == "--checked";
     if (!checked && argc != 6) return 2;
     const std::string name = argv[1], mode = argv[5];
+    const bool search = mode == "search";
+    if (search ? argc < 8 : argc > 7) return 2;
     if (!std::regex_match(name, std::regex("[A-Za-z][A-Za-z0-9_]*"))) return 2;
     auto dimension = [](const std::string &arg) {
         if (!std::regex_match(arg, std::regex("[1-9][0-9]{0,4}")) || std::stoi(arg) > 16384)
@@ -20,7 +24,17 @@ int main(int argc, char **argv) try {
     std::smatch parts;
     const bool blocked = std::regex_match(mode, parts, std::regex("r([1-9][0-9]?)g([1-9][0-9]?)"));
     if (!blocked && mode != "plain" && mode != "tiled" && mode != "unrolled" &&
-        !(checked && (mode == "automatic" || mode == "scalar"))) return 2;
+        !(checked && (search || mode == "automatic" || mode == "scalar"))) return 2;
+    std::vector<schedule::register_tile> candidates;
+    if (search) {
+        const std::regex pattern("r([1-9][0-9]?)g([1-9][0-9]?)(-loop-r)?(-loop-g)?");
+        for (int i = 7; i < argc; ++i) {
+            std::cmatch key;
+            if (!std::regex_match(argv[i], key, pattern)) return 2;
+            candidates.push_back({std::stoi(key[1].str()), std::stoi(key[2].str()),
+                                  !key[3].matched, !key[4].matched});
+        }
+    }
 
     init(name);
     using T = Halide::Target;
@@ -45,9 +59,10 @@ int main(int argc, char **argv) try {
         return zero(row, col) + a(row, step - origin) * b(step - origin, col);
     };
     bool applied = false;
-    if (checked && (blocked || mode == "automatic")) {
+    if (checked && (blocked || search || mode == "automatic")) {
         schedule::plan_options opts;
         opts.mode = blocked ? schedule::policy::explicit_tile : schedule::policy::automatic;
+        opts.candidates = std::move(candidates);
         if (blocked) opts.tile = {std::stoi(parts[1].str()), std::stoi(parts[2].str())};
         const auto contract = schedule::cell_contract::independent_dense_no_alias;
         const auto plan = schedule::analyze(zero, z, m, n, origin, depth, target, contract, update, opts);

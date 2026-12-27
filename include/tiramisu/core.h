@@ -15,6 +15,7 @@
 #include <memory>
 #include <string.h>
 #include <stdint.h>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <sstream>
@@ -156,10 +157,40 @@ bool supports_riscv_cpu_target(const Halide::Target &target);
 /** Generate a CPU object for an explicit Halide target, including its exact feature set.
  *  For example, use Halide::Target(Halide::Target::Linux, Halide::Target::RISCV, 64)
  *  for RV64 Linux. This does not change the default target for other calls.
- *  Pass a Target object. A raw string literal converts to the legacy CUDA bool.
+ *  Pass a Target object, including any required features.
  */
 void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
              const Halide::Target &target, bool gen_python = false);
+
+namespace codegen_detail {
+// These arguments would silently select a legacy CUDA or Python bool.
+// Deduce by value so string literals decay to character pointers.
+template<class T> struct misplaced_target : std::integral_constant<bool,
+    std::is_same<T, Halide::Target::OS>::value ||
+    std::is_same<T, Halide::Target::Arch>::value ||
+    std::is_same<T, Halide::Target::Feature>::value> {};
+
+template<class T> struct misplaced_target<T *> {
+    using Pointee = typename std::remove_cv<T>::type;
+    static constexpr bool value =
+        std::is_same<Pointee, Halide::Target>::value ||
+        std::is_same<Pointee, char>::value ||
+        std::is_same<Pointee, wchar_t>::value ||
+#ifdef __cpp_char8_t
+        std::is_same<Pointee, char8_t>::value ||
+#endif
+        std::is_same<Pointee, char16_t>::value ||
+        std::is_same<Pointee, char32_t>::value;
+};
+
+template<class Option, class Python>
+using reject_misplaced_target = typename std::enable_if<
+    misplaced_target<Option>::value || misplaced_target<Python>::value>::type;
+}
+
+template<class Option = bool, class Python = bool>
+codegen_detail::reject_misplaced_target<Option, Python>
+codegen(const std::vector<tiramisu::buffer *> &, const std::string &, Option, Python = false) = delete;
 
 /**
  * Full check of schedule legality for this function using dependency analysis 
@@ -343,7 +374,7 @@ private:
     /**
       * A vector representing the vectorized dimensions around
       * the computations of the function.
-      * Target-width RVV tags also capture the dynamic schedule prefix.
+      * RVV target-width and planner tags capture the dynamic schedule prefix.
       * A later interchange can preserve both the depth and the extent.
       */
     struct vector_dimension {
@@ -351,8 +382,47 @@ private:
         int level;
         int length;
         std::shared_ptr<isl_map> coordinates;
+        // An untyped tag can be followed by legacy non-RVV scheduling.
+        // Check its source only once an RVV target has been requested.
+        computation *manual_source = nullptr;
+        // Set while building the AST and checked at every statement leaf.
+        bool ast_axis_matches = false;
     };
     std::vector<vector_dimension> vector_dimensions;
+    bool vector_axis_matches(const vector_dimension &tag) const;
+    // The cached Halide statement can outlive the mutable schedule and tags.
+    std::pair<std::string, int> invalid_stmt_axis{"", -1};
+    void validate_generated_schedule(const Halide::Target &target) const;
+
+    // Checked cell updates own a root-ordered chain. Track the original
+    // dynamic coordinates, independently of static ordering and the zero
+    // padding added when schedules of different depths are aligned.
+    struct ordered_annotations {
+        std::vector<std::pair<int, int>> vectors, unrolls;
+        bool allowed = true;
+    };
+    struct ordered_binding {
+        computation *source;
+        std::shared_ptr<isl_map> access;
+        const buffer *storage;
+        std::vector<expr> dimensions;
+        primitive_t element;
+        argument_t role;
+    };
+    struct ordered_stage {
+        computation *stage;
+        std::string name, target;
+        int last_level;
+        std::size_t expression_revision;
+        std::shared_ptr<isl_map> coordinates;
+        std::vector<ordered_binding> bindings;
+        ordered_annotations annotations;
+    };
+    std::vector<ordered_stage> ordered_stages;
+    std::size_t ast_ordered_count = 0, stmt_ordered_count = 0;
+    ordered_annotations ordered_tags(const std::string &name) const;
+    void validate_ordered_stages() const;
+    void validate_ordered_schedule(const Halide::Target &target) const;
 
     /**
       * A vector representing the distributed dimensions around
@@ -960,6 +1030,9 @@ protected:
     void add_mapping(std::pair<std::string, tiramisu::buffer *> p);
 
 private:
+    void validate_codegen_target(const Halide::Target &target,
+                                 hardware_architecture_t backend = hardware_architecture_t::arch_cpu) const;
+    void validate_static_buffer_sizes(const Halide::Target &target) const;
     void prepare_halide_stmt(const std::vector<tiramisu::buffer *> &arguments, bool gen_cuda_stmt);
     void compile_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
                             hardware_architecture_t hw_architecture, bool gen_python) const;
@@ -1220,7 +1293,20 @@ public:
       */
     void gen_halide_obj(const std::string &obj_file_name, const tiramisu::hardware_architecture_t hw_architecture, bool gen_python = false) const;
 
-    /** Inspect the partially lowered statement without compiling a module. */
+    /** Compile an existing Halide statement with the exact CPU target features. */
+    void gen_halide_obj(const std::string &obj_file_name, const Halide::Target &target,
+                        bool gen_python = false) const;
+
+    template<class Option = bool, class Python = bool>
+    codegen_detail::reject_misplaced_target<Option, Python>
+    gen_halide_obj(const std::string &, Option, Python = false) const = delete;
+
+    template<class Option = bool, class Python = bool>
+    codegen_detail::reject_misplaced_target<Option, Python>
+    gen_halide_obj(const std::string &, Halide::Target::OS, Halide::Target::Arch, int,
+                   Option, Python = false) const = delete;
+
+    /** Inspect a partially lowered statement for a valid AOT target. */
     std::string get_halide_ir(const std::vector<tiramisu::buffer *> &arguments);
     std::string get_halide_ir(const std::vector<tiramisu::buffer *> &arguments,
                               const Halide::Target &target);
@@ -1277,6 +1363,10 @@ public:
     /** CPU AOT compilation for a caller-specified target. */
     void codegen(const std::vector<tiramisu::buffer *> &arguments, const std::string &obj_filename,
                  const Halide::Target &target, bool gen_python = false);
+
+    template<class Option = bool, class Python = bool>
+    codegen_detail::reject_misplaced_target<Option, Python>
+    codegen(const std::vector<tiramisu::buffer *> &, const std::string &, Option, Python = false) = delete;
 
     /**
       * Return the computation of the function that has the name \p str.
@@ -1990,6 +2080,7 @@ class computation
 private:
 
     std::shared_ptr<isl_map> vector_coordinates(int level) const;
+    void record_vector_coordinates(std::size_t previous_tags);
 
     /**
       * Access function.  A map indicating how each computation should be stored
@@ -2051,6 +2142,9 @@ private:
       * ("what" should be computed).
       */
     tiramisu::expr expression;
+    // Even replacing a post-planning expression with the same data type
+    // can introduce a dependence across cells or change reduction order.
+    std::size_t expression_revision = 0;
 
     /**
       * If has_multiple_definitions() is true, then this variable contains the
@@ -5595,6 +5689,8 @@ protected:
      * are the indices for each dimension of the buffer.
      */
     //@{
+    // Return the element count of a checked dense shape, or -1 for symbolic dimensions.
+    static int64_t dense_shape(const tiramisu::buffer &b, halide_dimension_t *shape);
     static Halide::Expr linearize_access(int dims, const halide_dimension_t *shape, isl_ast_expr *index_expr);
     static Halide::Expr linearize_access(int dims, const halide_dimension_t *shape, std::vector<tiramisu::expr> index_expr);
     static Halide::Expr linearize_access(int dims, std::vector<Halide::Expr> &strides, std::vector<tiramisu::expr> index_expr);

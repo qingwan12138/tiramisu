@@ -13,6 +13,7 @@ int main(int argc, char **argv) try {
     if (mode == "r4g2") tile = {4, 2};
     else if (mode == "r4g4") tile = {4, 4};
     else if (mode == "r6g2") tile = {6, 2};
+    else if (mode == "r3g2loop") tile = {3, 2, false, true};
     else if (mode != "host" && mode != "scalar") return 2;
     const std::string name = "dynamic_" + example + "_" + mode;
     init(name);

@@ -9,6 +9,7 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'utils/rvv/**'
+      - 'cmake/**'
       - 'CMakeLists.txt'
       - 'configure.cmake'
 
@@ -69,7 +70,9 @@ jobs:
         shell: bash
         run: |
           python3 -I -B tests/riscv/coverage/legacy/run.py --check
-          for checker in check-apps coverage/matrix/matrix selection/report-select dispatch/report-dynamic parallel/report-parallel parallel/verify-log; do
+          python3 -I -B tests/riscv/coverage/legacy/test_x100.py
+          python3 -I -B tests/riscv/ordered-output/audit.py --self-test
+          for checker in check-apps coverage/matrix/matrix selection/report-select dispatch/report-dynamic parallel/report-parallel parallel/verify-log team/report-team; do
             python3 -I -B "tests/riscv/$checker.py" --self-test
           done
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -125,7 +128,7 @@ jobs:
       - name: Build and validate installed CPU applications
         if: matrix.profile == 'x100'
         shell: bash
-        run: bash tests/riscv/extensions.sh planner matrix dispatch parallel selection legacy
+        run: bash tests/riscv/extensions.sh planner matrix dispatch parallel selection team legacy legacy-x100 large ordered-output
       - name: Save versioned CPU kits and diagnostic logs
         if: always() && matrix.profile == 'x100'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

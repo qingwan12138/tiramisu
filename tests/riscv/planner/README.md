@@ -80,6 +80,51 @@ a partial object or resume a failed code generation on the same graph.
   `<tiramisu/schedule/register_plan.h>` exports `rank_tiles` for ranking
   already validated implementations. It performs no graph or CPU checks.
 
+## Searching a caller-defined list
+
+With `policy::automatic`, leave `options.candidates` empty for the
+`ordered-f32-v1` choices. Supply a nonempty list before `analyze` to opt
+into `ordered-f32-v2`. This list includes one rolled row loop.
+
+~~~cpp
+options.candidates = {{4,2}, {4,3}, {5,3}, {3,2,false,true}};
+options.resources.registers = 24;
+options.resources.code_budget = 48;
+~~~
+
+Each entry is a row count and a number of target-width vector groups,
+with two flags to unroll the row and group loops. Both flags default to
+true. The standalone equivalent is `sch::rank_static_tiles(m,n,k,lanes,
+options.candidates,resources)`. Derive the counts in `resources` from the
+expression if using the standalone function. Analysis does this itself.
+Rows and groups are positive and their product is at most 24. A duplicate
+including the flags is invalid, even for an input requiring fallback.
+The original schedule is always considered, wins ties and remains the
+default when no policy was requested. Other ties follow list order.
+
+The static model checks the largest actual region for register pressure
+and sums the generated bodies across the complete partition. A rolled
+inner loop may force a load and store of the accumulator inside K. The
+model charges that pair when the loop survives specialization. Later
+compiler changes can alter register allocation, loop structure and memory
+traffic. Treat the scores as a filter and validate costs on the deployment
+target. Changing candidate order, membership or unrolling invalidates an
+offline record. A key such as `r3g2-loop-r` denotes the rolled row loop.
+No shape, operator name or measurement is consulted outside the supplied
+problem parameters and optional record.
+
+Keep the checked stage sequence, input mappings, seed, expressions,
+schedule tags, target and root order intact through object generation.
+The check includes physical buffer dimensions and associated let
+statements. Restoring an access map after storage folding can leave
+a different dense stride. Such a change invalidates the schedule.
+Build a new plan before changing the graph. Low-level callers must
+regenerate the time-space domain, ISL AST and Halide statement together.
+Manual RVV vector tags require a matching loop in the emitted AST. An
+eliminated outer dimension can move a tag onto a different loop even
+when the two extents are equal. Ask the target-aware API to vectorize
+an independent axis, or keep the original serial schedule.
+
 ## Optional offline record
 
 Set `options.identity` to the actual compiler and flags, Tiramisu revision,
@@ -109,7 +154,18 @@ runs a second process to override the static choice with an offline fixture.
 It checks the emitted RV64 object, links with the scalar runtime, tests
 capability guards, and executes the scaled reduction twice and an
 order-sensitive cancellation test at VLEN 256 and 512 under QEMU. Only a
-successful run renames the staging directory to `verified` and copies the verified static
-binary to `board/check_planner`. On a verified X100 core run
-`HL_NUM_THREADS=1 taskset -c "$CPU" ./check_planner`. The fixture contains
-no performance measurements.
+successful run renames the staging directory to `verified`. On a verified
+X100 core run all three binaries from `board`.
+
+~~~bash
+export HL_NUM_THREADS=1
+for test in check_planner check_ordered check_search; do
+    taskset -c "$CPU" "./$test" || exit $?
+done
+~~~
+
+These cover the original cache, ordered stages and a v2 offline choice
+with a rolled row loop. The fixture contains no performance measurements.
+For a custom set the installed example in [block_generator.cpp](../block_generator.cpp)
+accepts `NAME M N K search --checked r4g2 r4g3 r3g2-loop-r`. Run it from a
+fresh output directory with the installed compiler and dependencies.

@@ -20,18 +20,30 @@ flags=(-std=c++17 -O2 -fno-lto -I"$host/include" -I"$deps/include")
 libs=(-pthread -ldl -lm)
 "$cc" -std=c++17 -O2 -Wall -Wextra -Werror -I"$host/include" "$src/view-test.cpp" -o view_test
 ./view_test
+"$cc" -std=c++17 -O2 -Wall -Wextra -Werror -I"$host/include" "$src/linked-test.cpp" -o linked_test
+./linked_test
+thread_flags=(-std=c++17 -O2 -pthread -fno-lto -Wall -Wextra -Werror -I"$host/include")
+"$cc" "${thread_flags[@]}" "$src/threads.cpp" -o threads_host
+timeout 30 ./threads_host 0 | tee threads-host.log
+"$rv" "${thread_flags[@]}" -march=rv64gc -mabi=lp64d -static "$src/threads.cpp" \
+    -Wl,--wrap=getauxval,--wrap=prctl -o threads_rv
+riscv64-linux-gnu-readelf -hA threads_rv > threads.elf
+if grep -Eq '_v[0-9]|_zve|_zvl' threads.elf; then exit 1; fi
 "$cc" "${flags[@]}" "$src/generator.cpp" -o generator -L"$host/lib" -L"$deps/lib" \
     -Wl,-rpath-link,"$deps/lib" -ltiramisu -lHalide -lisl "${libs[@]}"
 objects=()
-for mode in host scalar r4g2 r4g4 r6g2; do
+for mode in host scalar r4g2 r4g4 r6g2 r3g2loop; do
     for example in product scaled distance; do
+        if [[ $mode == r3g2loop && $example != product ]]; then continue; fi
         name=dynamic_${example}_$mode
         echo "Generating $name"
         LD_LIBRARY_PATH="$host/lib:$deps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             ./generator "$example" "$mode" > "$name.ir" || { tail -50 "$name.ir"; exit 1; }
         test -s "$name.o.h"
         if [[ $mode == host ]]; then continue; fi
-        objects+=("$name.o")
+        # Keep the extra application-specific registry outside the original
+        # dynamic-cost-v1 experiment and its twelve-object manifest.
+        if [[ $mode != r3g2loop ]]; then objects+=("$name.o"); fi
         riscv64-linux-gnu-readelf -hA "$name.o" > "$name.elf"
         grep -Eq 'Class: +ELF64' "$name.elf"
         grep -Eq 'Machine: +RISC-V' "$name.elf"
@@ -53,10 +65,12 @@ for mode in host scalar r4g2 r4g4 r6g2; do
         "$cc" "${flags[@]}" -DDYNAMIC_HOST "$src/check.cpp" dynamic_*_host.o \
             "${libs[@]}" -o host
         ./host | tee host.log
+        ./host --extended | tee extended-host.log
+        grep -Fxq 'PASS: dynamic-extended-v1 VLEN=0 checks=540 scalar=360 packed=180 vector=0 custom=0' extended-host.log
     fi
 done
 "$rv" "${flags[@]}" -march=rv64gc -mabi=lp64d -static "$src/check.cpp" \
-    "${objects[@]}" "$runtime" "${libs[@]}" -o check_dynamic
+    "${objects[@]}" dynamic_product_r3g2loop.o "$runtime" "${libs[@]}" -o check_dynamic
 riscv64-linux-gnu-nm -S --defined-only check_dynamic > symbols.txt
 [[ $(grep -Ec ' halide_malloc$' symbols.txt) == 1 ]]
 for symbol in _start main; do
@@ -66,8 +80,13 @@ done
 for bits in 0 128 256 512; do
     cpu=rv64,v=false
     if (( bits )); then cpu="rv64,v=true,vext_spec=v1.0,elen=64,vlen=$bits"; fi
+    timeout 30 "$qemu" -cpu "$cpu" ./threads_rv "$bits" | tee "threads-$bits.log"
     "$qemu" -cpu "$cpu" -d in_asm -D "$bits.trace" ./check_dynamic | tee "$bits.log"
     grep -Fxq "PASS: dynamic-v1 VLEN=$bits checks=1260 empty=120 packed=180" "$bits.log"
+    "$qemu" -cpu "$cpu" ./check_dynamic --extended | tee "extended-$bits.log"
+    counts='scalar=360 packed=180 vector=0 custom=0'
+    if (( bits >= 256 )); then counts='scalar=156 packed=180 vector=204 custom=54'; fi
+    grep -Fxq "PASS: dynamic-extended-v1 VLEN=$bits checks=540 $counts" "extended-$bits.log"
 done
 python3 -I "$src/check-path.py"
 mkdir board

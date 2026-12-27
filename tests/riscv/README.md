@@ -57,22 +57,43 @@ tiramisu::codegen({&x, &y, &z}, "add.o", rv64);
 ```
 
 This writes `add.o` and `add.o.h`. The same overload is available on
-`tiramisu::function`. Use a `Halide::Target` object, since a bare string
-literal can select the historical Boolean CUDA argument. The caller
-controls the full feature set. For instance, use
+`tiramisu::function`. Both `codegen` forms and `gen_halide_obj` reject
+strings, target pointers and standalone Halide OS, architecture or feature
+enums in Boolean argument positions. These values could otherwise enable
+CUDA or Python output by accident. The caller controls the full feature
+set. For instance, use
 `rv64.with_feature(Target::LargeBuffers)` when needed. The RISC-V CPU
 profile requires 64-bit Linux, LP64D and a matching backend. Use
 `tiramisu::supports_riscv_cpu_target(rv64)` to check the requested
 feature set before code generation. JIT, RV32 and host-only features
 are rejected on this path.
 
+If the generator has already produced its Halide statement, use
+`f.gen_halide_obj("add.o", rv64)` to keep the exact features, including
+`NoRuntime` or `RVV` when set. For X100, use the same
+`tiramisu::spacemit_x100_target()` for scheduling and object emission.
 The existing low-level call
 `f.gen_halide_obj("add.o", rv64.os, rv64.arch, rv64.bits)` uses the
-specified triple after statement generation. It retains the legacy
-`LargeBuffers` default. Only x86 triples receive the historical AVX and
+specified triple after statement generation. The RISC-V path accepts
+only the CPU backend, including when an explicit hardware architecture
+is passed after the triple. It retains the legacy `LargeBuffers`
+default. Only x86 triples receive the historical AVX and
 SSE4.1 defaults. Calls without a target continue to use the host.
-`f.get_halide_ir(args, rv64)` exposes intermediate IR for inspection.
-Verify the final architecture and ABI on the object itself.
+`f.get_halide_ir(args, rv64)` checks the same target requirements as
+CPU AOT generation before lowering the statement. It returns intermediate
+IR. Verify the final architecture and ABI on the object itself.
+
+To check an installed SDK, run the following command on the x86-64
+build host. It exercises overload resolution, target rejection, IR preview
+and ELF output in a new subdirectory of the specified output directory.
+
+```bash
+bash tests/riscv/target-contract/run.sh build/host-install \
+    build/rvv-x100/prefix x100 build/installed/target-contract
+```
+
+For a scalar build, use `build/riscv/prefix scalar` in place of
+`build/rvv-x100/prefix x100`.
 
 ## Reproduce from a clean Linux checkout
 

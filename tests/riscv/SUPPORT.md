@@ -51,7 +51,7 @@ unset HL_LLVM_ARGS HL_TARGET RISCV_CACHED_PREFIX
 export JOBS=2
 bash tests/riscv/build-kit.sh x100
 bash tests/riscv/block-aot.sh
-bash tests/riscv/extensions.sh planner matrix dispatch parallel selection legacy
+bash tests/riscv/extensions.sh planner matrix dispatch parallel selection team legacy legacy-x100 large ordered-output
 ~~~
 
 On a disposable non-root Linux host with OpenSSH client and server
@@ -74,6 +74,12 @@ build can restore a matching prefix. The push commit marker `[fresh-deps]`
 bypasses both restoration and saving of the dependency caches.
 
 ### Use the installed compiler
+
+An [external CMake project](external/README.md) can import
+`Tiramisu::tiramisu` from the installed CPU SDK. Keep the generator's C++
+headers and shared library together and rebuild the generator when upgrading.
+The C++ class layout can change across source revisions. The generated C
+interface uses Halide buffer descriptors on the target.
 
 [stencil_generator.cpp](stencil_generator.cpp) and
 [installed.sh](installed.sh) form an external example. From the X100
@@ -114,8 +120,9 @@ error. RVV target-width tags compare the dynamic schedule prefix at
 lowering for every tagged stage, including for fusion and equal-width
 axis swaps. This conservative check also includes the iteration domain
 and parameter context. Finish specialization and outer loop shifts first.
-Integer-width tags retain
-their legacy depth-based semantics. An unproven vector extent or
+Integer-width tags also check their saved coordinates on RVV targets.
+A later split of a strictly inner loop may partition the statement if
+the tagged prefix still matches and the new map is a subset. An unproven vector extent or
 mismatched unroll factor preserves the actual extent and skips the requested
 transformation. Apply interchanges and tiles before final tagging.
 
@@ -149,12 +156,15 @@ reports require a verified device-tree token and exactly 256 bits.
 
 | Facility | Contract and independent checks |
 | --- | --- |
-| [Frozen legacy suite](coverage/legacy/README.md) | [199 numbered entries](coverage/legacy/cpu-v1.csv), 149 applicable host and RV64GC tests. Every exclusion has a reason and restoration condition. Legality-only checks are marked separately. |
+| [Frozen legacy suite](coverage/legacy/README.md) | [199 numbered entries](coverage/legacy/cpu-v1.csv), 149 applicable host, RV64GC and separately retargeted X100 tests. Every exclusion has a reason and restoration condition. Legality-only checks are marked separately. |
+| [Large buffers](large/README.md) | 64-bit dense CPU loads and stores with literal, folded and symbolic dimensions. Verify signed offsets, invalid shapes and ISA guards separately. |
+| [Ordered output chains](ordered-output/README.md) | Independent output cells, FP32 and FP64, with ordered reductions and staged consumers. Verify full vectors, half vectors and scalar tails. |
 | [Operator matrix](coverage/matrix/README.md) | [104 cases](coverage/matrix/cases.csv) per configuration. Host x86-64, RV64GC with V off and VLEN 128, X100 with VLEN 256 and 512. Both scalar and vector paths on an eligible board. |
 | [Checked register planner](planner/README.md) | Installed C++17 template. Static dense 2D FP32, single ordered self-update, bounded affine reads, explicit caller contract, checked partition and conservative fallback. |
 | [Symbolic applications](dispatch/README.md) | Trusted update builder and validated runtime views. Separate scalar object, complete tiles and two non-overlapping strips. Positive strides can use packing. Unsupported aliases fail before the call. |
 | [Static selection](selection/README.md) | Original, explicit and automatic policies, deterministic ranking, optional versioned offline record. Compare 88 objects on 11 shapes with the same StrictFloat contract. Five held-out shapes. |
 | [Parallel blocks](parallel/README.md) | Opt-in output partition, one level of parallelism, per-worker preflight and pinning. No replay of partial output. The original single-thread path remains available. |
+| [Reusable team](team/README.md) | Optional persistent workers with a common preflight before each batch. The verifier checks that both parallel drivers link the same scalar, vector and runtime objects. |
 | [Earlier register-block control](REGISTER-BLOCK.md) | Six shapes, six requests per shape, separate numerical contract. The compatibility header forwards to the installed implementation. |
 
 The checked planner requires `StrictFloat` on all comparable variants.
@@ -208,14 +218,22 @@ tar -xJf "$APPS/board.tar.xz"
 sha256sum --strict --quiet -c SHA256SUMS
 test "$(head -n 1 build-info.txt)" = "Tiramisu $SHA"
 taskset -c "$CPU" bash legacy/run.sh
+taskset -c "$CPU" bash legacy-x100/run.sh
+taskset -c "$CPU" large/wide_rv64
+taskset -c "$CPU" large/wide_x100
+taskset -c "$CPU" ordered-output/check_ordered_output
 taskset -c "$CPU" bash matrix/run.sh
 taskset -c "$CPU" planner/check_planner
+taskset -c "$CPU" planner/check_ordered
+taskset -c "$CPU" planner/check_search
 taskset -c "$CPU" dispatch/check_dynamic
+taskset -c "$CPU" dispatch/check_dynamic --extended
 taskset -c "$CPU" dispatch/bench_dynamic > ../paths.csv 2> ../paths.log
 cmp dispatch/profiles.csv ../paths.csv
 taskset -c "$CPU" selection/select_compare
 taskset -c "$CPU" parallel/parallel_audit
 parallel/parallel_gemm 2> ../parallel.log
+team/check_team > ../team.out 2> ../team.log
 sha256sum --strict --quiet -c SHA256SUMS
 ~~~
 

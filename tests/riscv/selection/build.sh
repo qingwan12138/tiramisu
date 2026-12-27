@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH CPATH CPLUS_INCLUDE_PATH LIBRARY_PATH HL_TARGET HL_LLVM_ARGS
 export LC_ALL=C HL_NUM_THREADS=1
 ulimit -c 0
 [[ $# == 1 && $1 == /* && ! -e $1 && ! -L $1 ]]
 src=$(cd "$(dirname "$0")" && pwd)
+[[ ! -e $src/../selection.inc && ! -L $src/../selection.inc ]]
 root=$(cd "$src/../../.." && pwd)
 host=$root/build/host-install
 work=$root/build/rvv-x100
@@ -49,6 +51,8 @@ expect 77 "$qemu" -cpu rv64,v=false ./check
 expect 77 "$qemu" -cpu "$cpu,vlen=128" ./check
 expect 2 "$qemu" -cpu "$cpu,vlen=256" ./check --measure
 expect 77 "$qemu" -cpu rv64,v=false ./select_compare
+expect 77 "$qemu" -cpu "$cpu,vlen=128" ./select_compare
+plans_sha=$(sha256sum plans.csv | cut -d' ' -f1)
 for bits in 256 512; do
     trace=()
     if (( bits == 256 )); then trace=(-d in_asm -D translated.log); fi
@@ -56,7 +60,7 @@ for bits in 256 512; do
     "$qemu" -cpu "$cpu,vlen=$bits" "${trace[@]}" ./check > "$bits.log" 2>&1 || rc=$?
     tail -n 4 "$bits.log"
     [[ $rc == 0 && $(grep -c '^PASS block_' "$bits.log") == 88 ]]
-    grep -Fq 'PASS: 88 AOT selections' "$bits.log"
+    grep -Fxq "PASS: 88 AOT selections plans=$plans_sha" "$bits.log"
 done
 riscv64-linux-gnu-nm -S --defined-only check > symbols.txt
 python3 -I "$src/check-code.py" symbols.txt translated.log block_*.o

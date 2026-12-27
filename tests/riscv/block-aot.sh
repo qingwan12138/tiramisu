@@ -65,6 +65,24 @@ python3 -I "$src/report-block.py" --self-test
 "${CXX:-g++}" -std=c++17 -O2 -I"$host/include" -I"$deps/include" \
     "$src/block_generator.cpp" -L"$host/lib" -L"$deps/lib" -Wl,-rpath-link,"$deps/lib" \
     -ltiramisu -lHalide -lisl -pthread -ldl -o generator
+# Check the public generator's explicit search mode outside both frozen
+# comparison suites. Invalid lists must leave no object or header.
+mkdir planner-cli
+(
+    cd planner-cli
+    export LD_LIBRARY_PATH="$host/lib:$deps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    expect_exit 2 ../generator empty 4 32 64 search --checked
+    expect_exit 2 ../generator trailing 4 32 64 automatic --checked r4g2
+    expect_exit 2 ../generator typo 4 32 64 search --checked r4g2-typo
+    expect_exit 1 ../generator duplicate 4 7 64 search --checked r4g2 r4g2 >duplicate.log
+    grep -q 'duplicate-tile' duplicate.log
+    test -z "$(find . -name '*.o' -o -name '*.o.h')"
+    ../generator chosen 32 64 64 search --checked r4g3 r3g2-loop-r >chosen.ir
+    grep -Eq '^DECISION (r4g3|r3g2-loop-r) minimum-estimated-work ordered-f32-v2 8 ' chosen.ir
+    grep -Fq 'Candidate r3g2-loop-r ' chosen.ir
+    test -s chosen.o
+    test -s chosen.o.h
+)
 cp inner/{build-info.txt,gemm_plain_scalar.o,HalideBuffer.h,HalideRuntime.h,riscv_runtime.h,LICENSE,Halide-LICENSE.txt} package/
 cp "$src"/{block_generator.cpp,register_block.h,block_compare.cpp,report-block.py,check-block-code.py,block-aot.sh} package/
 mkdir -p package/tiramisu/schedule

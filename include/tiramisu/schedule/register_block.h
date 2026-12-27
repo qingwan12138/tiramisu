@@ -192,16 +192,64 @@ inline bool dense_box(const computation &c, isl_map *access, int rows, int cols,
 
 }  // namespace register_detail
 
-// Keep the subset of graph internals used for inspection in one place.
-// The only mutating member is the exception boundary around construction.
+// Keep inspection, guarded scheduling and rollback of private graph state
+// together, without changing the semantics of unrelated low-level tags.
 struct graph_reader {
     static bool ordinary(const computation &c) {
         return !c.is_let_stmt() && !c.is_library_call() && !c.should_drop_rank_iter() &&
                !c._is_nonblock_or_async && !c.wait_access_map;
     }
 
+    // A new ordered-output chain starts after all input views are bound.
+    // Later appends may add only the stages owned by that same chain.
+    static std::size_t ordered_inputs(const function &f, const stages &keep) {
+        if (f.context_set || !f.invariants.empty() || f.use_low_level_scheduling_commands ||
+            f.ordered_stages.size() != keep.size() ||
+            !global::is_auto_data_mapping_set() || global::get_loop_iterator_data_type() != p_int32)
+            throw std::invalid_argument("Unsupported ordered output context");
+        std::size_t inputs = 0;
+        for (auto *c : f.body) {
+            if (!c->should_schedule_this_computation()) {
+                if (!binding(*c) || !ordinary(*c) || !c->get_associated_let_stmts().empty() ||
+                    c->get_predicate().is_defined() || c->is_inline_computation() ||
+                    c->has_multiple_definitions())
+                    throw std::invalid_argument("Expected ordinary bound input views");
+                ++inputs;
+            }
+        }
+        if (inputs + keep.size() != f.body.size())
+            throw std::invalid_argument("Unexpected scheduled writer");
+        for (std::size_t i = 0; i < keep.size(); ++i)
+            if (f.ordered_stages[i].stage != keep[i].get())
+                throw std::invalid_argument("Ordered output chain changed");
+        return inputs;
+    }
+
+    static bool ordered_input_map(const computation &source, int outer, int inner = 0) {
+        auto *map = source.get_access_relation();
+        if (!map || source.should_schedule_this_computation()) return false;
+        if (inner) return register_detail::dense_box(source, map, outer, inner, 0, 0);
+        auto *domain = source.get_iteration_domain();
+        if (isl_set_dim(domain, isl_dim_param) || isl_set_dim(domain, isl_dim_set) != 1 ||
+            isl_map_dim(map, isl_dim_param) || isl_map_dim(map, isl_dim_out) != 1) return false;
+        const std::string text = "{ [i] -> [i] : 0 <= i < " + std::to_string(outer) + " }";
+        auto *expected = isl_map_read_from_str(isl_set_get_ctx(domain), text.c_str());
+        expected = isl_map_set_tuple_name(expected, isl_dim_in, source.get_name().c_str());
+        expected = isl_map_set_tuple_name(expected, isl_dim_out, isl_map_get_tuple_name(map, isl_dim_out));
+        auto *full = isl_map_domain(isl_map_copy(expected));
+        auto *actual = isl_map_intersect_domain(isl_map_copy(map), isl_set_copy(domain));
+        const bool dense = isl_set_is_equal(full, domain) == isl_bool_true &&
+                           isl_map_is_equal(actual, expected) == isl_bool_true;
+        isl_set_free(full);
+        isl_map_free(expected);
+        isl_map_free(actual);
+        return dense;
+    }
+
     static bool names_available(const function &f, const std::string &id) {
         if (!f.get_computation_by_name(id).empty() || f.get_buffers().count(id)) return false;
+        const auto tags = f.ordered_tags(id);
+        if (!tags.allowed || !tags.vectors.empty() || !tags.unrolls.empty()) return false;
         for (const char *suffix : {"io", "jo", "k", "r", "g", "v"})
             if (var::declared_vars.count(id + suffix)) return false;
         return true;
@@ -246,6 +294,8 @@ struct graph_reader {
         auto *f = global::get_implicit_function();
         if (!f || var::declared_vars.count(name) || !f->get_computation_by_name(name).empty() ||
             f->get_buffers().count(name)) return false;
+        const auto tags = f->ordered_tags(name);
+        if (!tags.allowed || !tags.vectors.empty() || !tags.unrolls.empty()) return false;
         for (const auto &inv : f->invariants)
             if (inv.get_name() == name) return false;
         return true;
@@ -391,6 +441,42 @@ struct graph_reader {
         return valid;
     }
 
+    // Half-width groups and fixed inner lanes of symbolic domains are not
+    // candidates for automatic vectorize(). Still bind the actual axis.
+    static void guard_vector(computation &stage, const var &axis, int width) {
+        const auto before = stage.get_function()->vector_dimensions.size();
+        stage.tag_vector_level(axis, width);
+        stage.record_vector_coordinates(before);
+    }
+
+    // Capture every dynamic axis, including K in scalar remainders. No
+    // transformation is allowed to change these coordinates after planning.
+    static void guard_ordered(computation &stage, const Halide::Target &target) {
+        auto &f = *stage.get_function();
+        const auto last = stage.get_loop_levels_number() - 1;
+        auto coordinates = last >= 0 ? stage.vector_coordinates(last) : nullptr;
+        // The seed is registered before appending any update. Capture its
+        // existing inputs once, then only the output map of each new stage.
+        std::vector<function::ordered_binding> bindings;
+        for (auto *source : f.body) {
+            if (source != &stage && !f.ordered_stages.empty()) continue;
+            if (auto *map = source->get_access_relation()) {
+                const auto *storage = binding(*source);
+                if (!storage) throw std::invalid_argument("Unknown ordered buffer");
+                bindings.push_back({source, std::shared_ptr<isl_map>(isl_map_copy(map), isl_map_free),
+                                    storage, storage->get_dim_sizes(), storage->get_elements_type(),
+                                    storage->get_argument_type()});
+            }
+        }
+        auto tags = f.ordered_tags(stage.get_name());
+        if (!coordinates || !stage.get_access_relation() || !tags.allowed ||
+            (!f.ordered_stages.empty() && f.ordered_stages.front().target != target.to_string()))
+            throw std::runtime_error("Invalid ordered stage or target");
+        f.ordered_stages.push_back({&stage, stage.get_name(), target.to_string(), last,
+                                    stage.expression_revision, std::move(coordinates),
+                                    std::move(bindings), std::move(tags)});
+    }
+
     // New, uniquely named stages only append to the body and tag lists.
     // Preserve graph edges, implicit buffers and start nodes on exceptions.
     // Fatal compiler diagnostics still require an isolated generator process.
@@ -398,6 +484,7 @@ struct graph_reader {
     static void construct(stages &keep, function &f, Build build) {
         const auto size = keep.size(), body = f.body.size();
         const auto vectors = f.vector_dimensions.size(), unrolls = f.unroll_dimensions.size();
+        const auto ordered = f.ordered_stages.size();
         auto starts = f.starting_computations;
         auto forward = f.sched_graph;
         auto reverse = f.sched_graph_reversed;
@@ -409,6 +496,7 @@ struct graph_reader {
             f.body.resize(body);
             f.vector_dimensions.resize(vectors);
             f.unroll_dimensions.resize(unrolls);
+            f.ordered_stages.resize(ordered);
             f.starting_computations.swap(starts);
             f.sched_graph.swap(forward);
             f.sched_graph_reversed.swap(reverse);
@@ -428,6 +516,8 @@ register_plan inspect_problem(computation &seed, buffer &out, int rows, int cols
                               Update &update, const plan_options &options, expr *frozen) {
     register_plan p;
     p.options = options;
+    const bool search = !options.candidates.empty();
+    if (search) p.version = "ordered-f32-v2";
     auto stop = [&](const char *reason, bool invalid = false) {
         p.state = invalid || options.required ? decision::invalid : decision::unchanged;
         p.reason = reason;
@@ -437,6 +527,10 @@ register_plan inspect_problem(computation &seed, buffer &out, int rows, int cols
     if (int64_t(first) + count > INT32_MAX || int64_t(options.row_min) + rows > INT32_MAX ||
         int64_t(options.col_min) + cols > INT32_MAX ||
         (rows && cols && !fits_buffer(rows, cols))) return stop("index-overflow", true);
+    if (search && options.mode != policy::automatic) return stop("candidates-require-automatic", true);
+    if (search) {
+        if (auto error = candidate_error(options.candidates)) return stop(error, true);
+    }
     if (options.mode == policy::original) return stop("original-policy");
     if (options.mode != policy::automatic && options.mode != policy::explicit_tile)
         return stop("invalid-policy", true);
@@ -479,7 +573,16 @@ register_plan inspect_problem(computation &seed, buffer &out, int rows, int cols
         if (!candidate.rejected.empty()) return stop(candidate.rejected.c_str());
         select(p, candidate, "explicit-tile");
     } else {
-        static_cast<plan_result &>(p) = rank_tiles(rows, cols, count, lanes, s.resources);
+        if (search) {
+            static_cast<plan_result &>(p) =
+                rank_static_tiles(rows, cols, count, lanes, options.candidates, s.resources);
+            if (p.state == decision::invalid) return p;
+            // Candidate order breaks ties and is part of the cache identity.
+            field(p.signature, p.version);
+            for (const auto &e : p.candidates) field(p.signature, e.variant);
+        } else {
+            static_cast<plan_result &>(p) = rank_tiles(rows, cols, count, lanes, s.resources);
+        }
         p.cache_key = key(p);
         if (!p.cache_key.empty() && !options.cached_record.empty()) {
             for (const auto &e : p.candidates) {
@@ -514,7 +617,7 @@ inline expr instantiate(const expr &e, const expr &i, const expr &j, const expr 
 template<class Update>
 bool build(stages &keep, const std::string &prefix, computation &seed, buffer &out,
            int rows, int cols, int first, int count, const Halide::Target &target,
-           register_tile tile, Update &update) {
+           register_tile tile, Update &update, bool ordered = false) {
     const int lanes = target.natural_vector_size<float>();
     const auto regions = partition(rows, cols, lanes, tile);
     auto *f = global::get_implicit_function();
@@ -525,6 +628,7 @@ bool build(stages &keep, const std::string &prefix, computation &seed, buffer &o
     keep.reserve(keep.size() + regions.size());
     graph_reader::construct(keep, *f, [&] {
         computation *previous = &seed;
+        if (ordered) graph_reader::guard_ordered(seed, target);
         for (const auto &p : regions) {
             const std::string id = prefix + std::to_string(keep.size());
             std::vector<var> axes;
@@ -553,10 +657,11 @@ bool build(stages &keep, const std::string &prefix, computation &seed, buffer &o
             if (p.width == lanes && !stage.vectorize(axes.back(), target))
                 throw std::runtime_error("Expected a complete independent vector group");
             if (p.width > 1 && p.width * 2 == lanes)
-                stage.tag_vector_level(axes.back(), p.width);
+                graph_reader::guard_vector(stage, axes.back(), p.width);
             if (p.height > 1 && tile.unroll_rows) stage.tag_unroll_level(row_level);
             if (p.groups > 1 && tile.unroll_groups) stage.tag_unroll_level(group_level);
             previous->then(stage, computation::root);
+            if (ordered) graph_reader::guard_ordered(stage, target);
             previous = &stage;
         }
     });
@@ -579,8 +684,10 @@ register_plan analyze(computation &seed, buffer &out, int rows, int cols, int fi
                                             contract, update, options, nullptr);
 }
 
-// False means no stage was registered. Retain keep until codegen. Generate
-// in a dedicated process and publish files only after successful verification.
+// False means no stage was registered. Retain keep, the planned target and
+// the root-ordered stage chain through codegen. Apply any user scheduling
+// before planning. Generate in a dedicated process and publish files only
+// after successful verification.
 template<class Update>
 bool apply(stages &keep, const std::string &prefix, computation &seed, buffer &out,
            int rows, int cols, int first, int count, const Halide::Target &target,
@@ -600,7 +707,7 @@ bool apply(stages &keep, const std::string &prefix, computation &seed, buffer &o
             plan.options.col_min ? j + plan.options.col_min : j, k, &frozen);
     };
     return register_detail::build(keep, prefix, seed, out, rows, cols, first, count,
-                                  target, fresh.tile, emit);
+                                  target, fresh.tile, emit, true);
 }
 
 // Source-compatible v1 API. Its contract covers the whole update, including

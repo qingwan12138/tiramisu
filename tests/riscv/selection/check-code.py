@@ -200,7 +200,7 @@ def check_path(symbol, counts):
                 f"{symbol}: missing e32 configuration, FP32 load, update or store")
 
 
-def inspect(path, linked):
+def inspect(path, linked, dimensions=None):
     symbol = path.stem
     _, shape, variant = symbol.split("_")
     obj = path.read_bytes()
@@ -234,8 +234,9 @@ def inspect(path, linked):
     for stream in (code, reached):
         check_path(symbol, metrics(stream))
 
-    prefix = dict(symbol=symbol, shape=shape, variant=variant, m=SHAPES[shape][0], n=SHAPES[shape][1],
-                  k=SHAPES[shape][2], object_bytes=len(obj), text_bytes=len(raw), ir_bytes=ir_bytes,
+    m, n, k = SHAPES[shape] if dimensions is None else dimensions
+    prefix = dict(symbol=symbol, shape=shape, variant=variant, m=m, n=n,
+                  k=k, object_bytes=len(obj), text_bytes=len(raw), ir_bytes=ir_bytes,
                   object_sha256=sha256(obj).hexdigest(), linked_address=hex(start))
     for low, high, scope in [(0, code[-1].pc, "symbol")] + loops(code):
         row = dict(prefix, scope=scope, begin=hex(low), end=hex(high))

@@ -54,6 +54,10 @@ printf '%s\n' '#include <tiramisu/riscv_runtime.h>' 'int main() { return tiramis
   c++ -std=c++17 -Ibuild/host-install/include -x c++ - -o build/check_probe
 ./build/check_probe
 
+bash tests/riscv/target-contract/run.sh build/host-install "$prefix" "$profile" build/installed/target-contract
+bash tests/riscv/large/run.sh build/host-install "$prefix" "$profile" build/installed/large
+bash tests/riscv/external/run.sh build/host-install "$prefix" "$profile" build/installed/external
+
 echo "Testing the installed host compiler with an independent stencil application"
 bash tests/riscv/installed.sh build/host-install "$prefix" host build/installed/host
 bash tests/riscv/installed.sh build/host-install "$prefix" rv64 build/installed/rv64
