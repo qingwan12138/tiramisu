@@ -56,7 +56,7 @@ void check_fallbacks(const Halide::Target &target) {
 
 void stale_vector_tag(const std::string &name, const Halide::Target &target, int height, bool restore = false) {
     var i("i", 0, height), j("j", 0, lanes32);
-    computation fill("fill", {i, j}, expr(1));
+    computation fill("fill", {i, j}, i * lanes32 + j);
     if (!fill.vectorize(j, target)) {
         ERROR("Expected a full vector before interchange", true);
     }
@@ -64,6 +64,48 @@ void stale_vector_tag(const std::string &name, const Halide::Target &target, int
     fill.interchange(i, j);
     if (restore) fill.interchange(j, i);
     buffer out("out", {height, lanes32}, p_int32, a_output);
+    fill.store_in(&out);
+    tiramisu::codegen({&out}, name + ".o", target);
+}
+
+void split_vector_tag(const std::string &name, const Halide::Target &target, int width) {
+    var i("i", 0, lanes32), j("j", 0, width);
+    computation fill("splitfill", {i, j}, i * width + j);
+    if (!fill.vectorize(j, target)) ERROR("Expected a split vector", true);
+    // The main update has two equally wide axes, even with a scalar tail.
+    fill.get_update(0).interchange(0, 2);
+    buffer out("out", {lanes32, width}, p_int32, a_output);
+    fill.store_in(&out);
+    tiramisu::codegen({&out}, name + ".o", target);
+}
+
+void fused_vector_tags(const std::string &name, const Halide::Target &target) {
+    var i("i", 0, lanes32), j("j", 0, lanes32);
+    computation first("first", {i, j}, i * lanes32 + j);
+    computation second("second", {i, j}, i * lanes32 + j + 100);
+    if (!first.vectorize(j, target) || !second.vectorize(j, target)) {
+        ERROR("Expected full vectors before fusion", true);
+    }
+    if (name == "rvv_fused_first") first.interchange(i, j);
+    if (name == "rvv_fused_second") second.interchange(i, j);
+    first.then(second, 1);
+    buffer a("a", {lanes32, lanes32}, p_int32, a_output);
+    buffer b("b", {lanes32, lanes32}, p_int32, a_output);
+    first.store_in(&a);
+    second.store_in(&b);
+    tiramisu::codegen({&a, &b}, name + ".o", target);
+}
+
+void contextual_vector_tag(const std::string &name, const Halide::Target &target) {
+    auto *f = global::get_implicit_function();
+    f->set_context_set("[n] -> { : n = 8 }");
+    var i("i"), j("j"), k("k");
+    computation fill("[n] -> { ctxfill[i,j,k] : 0 <= i < n and 0 <= j,k < 8 }",
+                     i * 64 + j * 8 + k, true, p_int32, f);
+    if (!fill.vectorize(j, target)) ERROR("Expected a full vector under n=8", true);
+    // ISL can eliminate i after specialization. Depth 1 then selects k.
+    if (name == "rvv_context_stale") f->set_context_set("[n] -> { : n = 1 }");
+    buffer out("out", {8, 8, 8}, p_int32, a_output);
     fill.store_in(&out);
     tiramisu::codegen({&out}, name + ".o", target);
 }
@@ -211,6 +253,12 @@ int main(int argc, char **argv) try {
     }
     if (name == "rvv_fallbacks") {
         check_fallbacks(target);
+    } else if (name == "rvv_split_16" || name == "rvv_split_17") {
+        split_vector_tag(name, target, name == "rvv_split_16" ? 16 : 17);
+    } else if (name == "rvv_context_ok" || name == "rvv_context_stale") {
+        contextual_vector_tag(name, target);
+    } else if (name == "rvv_fused_first" || name == "rvv_fused_second" || name == "rvv_fused_ok") {
+        fused_vector_tags(name, target);
     } else if (name == "rvv_stale_tag_8" || name == "rvv_restored_tag") {
         stale_vector_tag(name, target, lanes32, name == "rvv_restored_tag");
     } else if (name == "rvv_stale_tag_3" || name == "rvv_stale_tag_16") {

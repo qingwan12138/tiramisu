@@ -12,12 +12,9 @@ cd "$edges"
 "$generator" rvv_fallbacks
 # Reject overrun, truncation and equal-width swaps. Restoring the original
 # schedule is valid even after two interchanges.
-for n in 3 8 16; do
-    name="rvv_stale_tag_$n"
-    diagnostic="Vector width 8 does not match loop extent"
-    if (( n == 8 )); then diagnostic="Vector axis changed for fill at level 1"; fi
+expect_stale_tag() {
+    local name=$1 diagnostic=$2 rc=0
     rm -f "$name.o" "$name.o.h"
-    rc=0
     "$generator" "$name" > "$name.log" 2>&1 || rc=$?
     if [[ $rc != 1 || -e $name.o || -e $name.o.h ]] ||
        ! grep -Fq "$diagnostic" "$name.log"; then
@@ -25,13 +22,26 @@ for n in 3 8 16; do
         cat "$name.log" >&2
         exit 1
     fi
+}
+for n in 3 16; do
+    expect_stale_tag "rvv_stale_tag_$n" "Vector width 8 does not match loop extent"
 done
-rm -f rvv_restored_tag.o rvv_restored_tag.o.h
-"$generator" rvv_restored_tag
-test -s rvv_restored_tag.o
-test -s rvv_restored_tag.o.h
-
+expect_stale_tag rvv_stale_tag_8 "Vector axis changed for fill at level 1"
+expect_stale_tag rvv_context_stale "Vector axis changed for ctxfill at level 1"
+expect_stale_tag rvv_split_16 "Vector axis changed for splitfill at level 2"
+expect_stale_tag rvv_split_17 "Vector axis changed for _splitfill_update_0 at level 2"
+for stage in first second; do
+    expect_stale_tag "rvv_fused_$stage" "Vector axis changed for $stage at level 1"
+done
 objects=()
+for name in rvv_restored_tag rvv_fused_ok rvv_context_ok; do
+    rm -f "$name.o" "$name.o.h"
+    "$generator" "$name"
+    test -s "$name.o"
+    test -s "$name.o.h"
+    objects+=("$name.o")
+done
+
 for n in 1 7 8 9 16 17; do
     name="rvv_add_i32_$n"
     rm -f "$name.o" "$name.o.h"
@@ -52,6 +62,7 @@ for bits in 256 512; do
     "$qemu" -cpu "$cpu" ./check_edges 2>&1 | tee "edges-$bits.log"
     grep -Fxq "Edge VLEN=$bits" "edges-$bits.log"
     grep -Fxq 'PASS: 6 RVV lengths guarded at both ends' "edges-$bits.log"
+    grep -Fxq 'PASS: 3 RVV schedules guarded at both ends' "edges-$bits.log"
 done
 for cpu in rv64,v=false rv64,v=true,vext_spec=v1.0,vlen=128,elen=64; do
     rc=0

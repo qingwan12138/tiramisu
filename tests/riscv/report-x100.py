@@ -148,7 +148,8 @@ def verify(source, expected_commit=None, expected_manifest=None):
         "check.log": ["VLEN=256", "Integer VLEN=256", "PASS: 3 RVV kernels",
                       "PASS: 3 RVV integer widths", "PASS: application selected rvv",
                       "PASS: five-point stencil", "Edge VLEN=256",
-                      "PASS: 6 RVV lengths guarded at both ends"],
+                      "PASS: 6 RVV lengths guarded at both ends",
+                      "PASS: 3 RVV schedules guarded at both ends"],
         "compare.log": ["VLEN=256", "PASS: 18 GEMM variants"],
     }
     for name, success in expected.items():
@@ -225,7 +226,8 @@ def self_test():
                        f"MANIFEST_SHA256={digest}\n"),
         "check.log": ("VLEN=256\nPASS: 3 RVV kernels\nInteger VLEN=256\nPASS: 3 RVV integer widths\n"
                       "PASS: application selected rvv\nPASS: five-point stencil\n"
-                      "Edge VLEN=256\nPASS: 6 RVV lengths guarded at both ends\n"),
+                      "Edge VLEN=256\nPASS: 6 RVV lengths guarded at both ends\n"
+                      "PASS: 3 RVV schedules guarded at both ends\n"),
         "compare.log": "VLEN=256\nPASS: 18 GEMM variants\n",
     }
 
@@ -257,6 +259,7 @@ def self_test():
     reject("check.log", files["check.log"].replace("Integer VLEN=256", "Integer VLEN=512"))
     reject("check.log", files["check.log"].replace("Edge VLEN=256", "Edge VLEN=128"))
     reject("check.log", files["check.log"].split("PASS: 6 RVV lengths")[0])
+    reject("check.log", files["check.log"].split("PASS: 3 RVV schedules")[0])
     reject("check.log", "VLEN=256\nPASS: 3 RVV kernels\n")
     reject("compare.log", "VLEN=256\nPASS: 6 GEMM variants\n")
     reject("compare.log", "VLEN=256\n" + files["compare.log"])

@@ -26,7 +26,9 @@ their speed ratios.
 Use separate fresh checkouts of a single full commit for the two profiles.
 The original x86 tests use AVX and SSE4.1. Start in a disposable environment
 with the package lists in [the workflow](../../.github/workflows/riscv.yml).
-Install Clang 18 alongside LLVM 14 only for the optional intrinsic test.
+Install Clang 18 alongside LLVM 14 for the full X100 sequence below.
+The basic X100 kit alone does not require it. The block build includes
+the intrinsic test and supplies inputs to selection and dynamic dispatch.
 Do not export `HL_LLVM_ARGS`, `HL_TARGET` or a cached installation into the
 build. Keep the install trees together.
 
@@ -100,7 +102,10 @@ NoBoundsQuery as optional feature flags. Bounds and ABI obligations remain
 with the caller. Do not opt out of checks to get a failing application to
 run. A known mismatch between loop extent and vector tag width is an
 error. RVV target-width tags compare the dynamic schedule prefix at
-lowering, including for equal-width axis swaps. Integer-width tags retain
+lowering for every tagged stage, including for fusion and equal-width
+axis swaps. This conservative check also includes the iteration domain
+and parameter context. Finish specialization and outer loop shifts first.
+Integer-width tags retain
 their legacy depth-based semantics. An unproven vector extent or
 mismatched unroll factor preserves the actual extent and skips the requested
 transformation. Apply interchanges and tiles before final tagging.

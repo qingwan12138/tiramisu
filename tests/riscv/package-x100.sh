@@ -44,7 +44,7 @@ for kernel in rvv_add_i8 rvv_add_u16 rvv_add_i64; do
     widths+=("$kernel.o")
 done
 edges=()
-for kernel in rvv_add_i32_{1,7,8,9,16,17}; do
+for kernel in rvv_add_i32_{1,7,8,9,16,17} rvv_restored_tag rvv_fused_ok rvv_context_ok; do
     cp "edges/$kernel".{o,o.h} .
     files+=("$kernel".{o,o.h})
     edges+=("$kernel.o")

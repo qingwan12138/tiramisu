@@ -161,6 +161,8 @@ grep -Fxq 'Edge VLEN=256' "$result/check.log" ||
     fail "Edge kernels did not confirm VLEN=256. Inspect $result/check.log." 77
 grep -Fxq 'PASS: 6 RVV lengths guarded at both ends' "$result/check.log" ||
     fail "Missing edge check success marker. Inspect $result/check.log."
+grep -Fxq 'PASS: 3 RVV schedules guarded at both ends' "$result/check.log" ||
+    fail "Missing schedule check success marker. Inspect $result/check.log."
 
 files=(build-info.txt report.txt check.log compare.log)
 if [[ $mode == benchmark ]]; then

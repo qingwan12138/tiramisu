@@ -1232,7 +1232,12 @@ std::shared_ptr<isl_map> computation::vector_coordinates(int level) const
     const int count = isl_map_dim(get_schedule(), isl_dim_out);
     if (count <= last)
         return {};
-    auto *map = isl_map_copy(get_schedule());
+    auto *map = isl_map_intersect_domain(isl_map_copy(get_schedule()),
+                                         isl_set_copy(get_iteration_domain()));
+    // Specializing an outer dimension to one can remove its loop in the
+    // AST and move a depth-based tag onto an equally wide inner axis.
+    if (auto *context = get_function()->get_program_context())
+        map = isl_map_intersect_params(map, isl_set_params(context));
     map = isl_map_project_out(map, isl_dim_out, last + 1, count - last - 1);
     for (int d = last - 1; d > 0; d -= 2)
         map = isl_map_project_out(map, isl_dim_out, d, 1);

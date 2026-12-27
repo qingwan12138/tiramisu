@@ -12,6 +12,9 @@
 #include "rvv_add_i32_9.o.h"
 #include "rvv_add_i32_16.o.h"
 #include "rvv_add_i32_17.o.h"
+#include "rvv_context_ok.o.h"
+#include "rvv_fused_ok.o.h"
+#include "rvv_restored_tag.o.h"
 
 int main() {
     // This translation unit runs on RV64GC, even when the kernel is unusable.
@@ -71,6 +74,41 @@ int main() {
             }
         }
     }
-    munmap(base, 7 * page);
     std::puts("PASS: 6 RVV lengths guarded at both ends");
+    // Exercise both output axes, the fused pair and the specialized domain.
+    // Distinct coordinate values detect a swap even on square outputs.
+    if (page < 512 * sizeof(int32_t)) return 1;
+    for (bool tail : {false, true}) {
+        auto start = [&](int p, size_t n) {
+            return reinterpret_cast<int32_t *>(base + p * page + (tail ? page - n * sizeof(int32_t) : 0));
+        };
+        Halide::Runtime::Buffer<int32_t> a(start(1, 64), 8, 8), b(start(3, 64), 8, 8);
+        Halide::Runtime::Buffer<int32_t> c(start(5, 512), 8, 8, 8);
+        for (int pass = 0; pass < 2; ++pass) {
+            a.fill(-1);
+            if (rvv_restored_tag(a.raw_buffer()) != 0) return 1;
+            for (int i = 0; i < 64; ++i)
+                if (a(i % 8, i / 8) != i) {
+                    std::fprintf(stderr, "FAIL: restored tag at %d\n", i);
+                    return 1;
+                }
+            a.fill(-2);
+            b.fill(-3);
+            c.fill(-4);
+            if (rvv_fused_ok(a.raw_buffer(), b.raw_buffer()) != 0 ||
+                rvv_context_ok(c.raw_buffer()) != 0) return 1;
+            for (int i = 0; i < 64; ++i)
+                if (a(i % 8, i / 8) != i || b(i % 8, i / 8) != i + 100) {
+                    std::fprintf(stderr, "FAIL: fused tag at %d\n", i);
+                    return 1;
+                }
+            for (int i = 0; i < 512; ++i)
+                if (c(i % 8, (i / 8) % 8, i / 64) != i) {
+                    std::fprintf(stderr, "FAIL: contextual tag at %d\n", i);
+                    return 1;
+                }
+        }
+    }
+    munmap(base, 7 * page);
+    std::puts("PASS: 3 RVV schedules guarded at both ends");
 }

@@ -2207,17 +2207,6 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                                   << " for " << tagged_stmts[tt].first << " at level " << level
                                   << ". Apply interchange and tiling before vectorize().", true);
                         }
-                        for (const auto &tag : fct.vector_dimensions) {
-                            if (tag.name != tagged_stmts[tt].first || tag.level != level || !tag.coordinates)
-                                continue;
-                            const auto stages = fct.get_computation_by_name(tag.name);
-                            const auto current = stages.size() == 1 ?
-                                stages.front()->vector_coordinates(level) : nullptr;
-                            if (!current || isl_map_is_equal(tag.coordinates.get(), current.get()) != isl_bool_true) {
-                                ERROR("Vector axis changed for " << tag.name << " at level " << level
-                                      << ". Apply interchange and tiling before vectorize().", true);
-                            }
-                        }
                         if (signed_extent || unsigned_extent) {
                             fortype = Halide::Internal::ForType::Vectorized;
                         } else {
@@ -2547,6 +2536,21 @@ void function::gen_halide_stmt()
 
     // Generate the statement that represents the whole function
     stmt = tiramisu::generator::halide_stmt_from_isl_node(*this, this->get_isl_ast(), 0, generated_stmts, false);
+
+    // A fused loop consumes only one tag when its ForType is chosen. Check
+    // every RVV target-width tag against the final schedule before publishing
+    // the IR, even when an earlier tag won or ISL elided the loop.
+    for (const auto &tag : vector_dimensions) {
+        if (!tag.coordinates)
+            continue;
+        const auto stages = get_computation_by_name(tag.name);
+        const auto current = stages.size() == 1 ?
+            stages.front()->vector_coordinates(tag.level) : nullptr;
+        if (!current || isl_map_is_equal(tag.coordinates.get(), current.get()) != isl_bool_true) {
+            ERROR("Vector axis changed for " << tag.name << " at level " << tag.level
+                  << ". Apply interchange and tiling before vectorize().", true);
+        }
+    }
 
     DEBUG(3, tiramisu::str_dump("The following Halide statement was generated:\n"); std::cout << stmt << std::endl);
 

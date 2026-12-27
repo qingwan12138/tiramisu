@@ -91,6 +91,7 @@ PASS: application selected rvv
 PASS: five-point stencil
 Edge VLEN=256
 PASS: 6 RVV lengths guarded at both ends
+PASS: 3 RVV schedules guarded at both ends
 PASS: 18 GEMM variants
 ```
 
