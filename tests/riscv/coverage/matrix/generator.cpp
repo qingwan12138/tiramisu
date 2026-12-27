@@ -398,7 +398,7 @@ int main(int argc, char **argv) try {
         tiramisu::init(name);
         // One native runtime per link. All X100 calls use the RV64GC one.
         if (mode == "x100" || &s != &cases[0]) target.set_feature(Halide::Target::NoRuntime);
-        if (s.family == "ieee") target.set_feature(Halide::Target::StrictFloat);
+        if (s.strict_float()) target.set_feature(Halide::Target::StrictFloat);
         Generator{s, name, target}.run();
         return 0;
     }

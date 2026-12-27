@@ -8,6 +8,10 @@ struct Spec {
     const char *id;
     std::string_view family, op, type;
     int m, n, k, seed;
+
+    bool strict_float() const {
+        return family == "ieee" || family == "reduce" || family == "linear" || family == "local";
+    }
 };
 
 inline constexpr Spec cases[] = {

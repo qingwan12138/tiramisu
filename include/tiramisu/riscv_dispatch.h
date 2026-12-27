@@ -9,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 namespace tiramisu {
@@ -42,6 +43,9 @@ struct dynamic_options {
     schedule::register_tile tile{4, 2};
     schedule::cell_contract contract = schedule::cell_contract::unknown;
     bool reads_initial_output = false;
+    // Number of distinct input streams and target budgets. This is a
+    // cost hint, independent of the safety contract and view checks.
+    schedule::tile_resources resources;
 };
 
 struct dynamic_result {
@@ -131,8 +135,9 @@ inline bool prebuilt(schedule::register_tile t) {
 
 // Static plans also handle shapes consisting entirely of strips. This
 // symbolic builder needs at least one complete tile in both dimensions.
-inline schedule::register_tile complete_tile(int m, int n, int k) {
-    const auto choice = schedule::rank_tiles(m, n, k, 8);
+inline schedule::register_tile complete_tile(int m, int n, int k,
+                                             const schedule::tile_resources &resources = {}) {
+    const auto choice = schedule::rank_tiles(m, n, k, 8, resources);
     schedule::register_tile tile{0, 0};
     int64_t best = std::numeric_limits<int64_t>::max();
     for (const auto &e : choice.candidates) {
@@ -146,6 +151,21 @@ inline schedule::register_tile complete_tile(int m, int n, int k) {
 }
 
 }  // namespace dispatch_detail
+
+// For a repeated shape, hoist only the cost calculation. The result is
+// ordinary scalar or explicit-tile policy, never a cached pointer, VLEN,
+// address range or permission. Pass it to dispatch_2d on every call.
+// Prepare again when the shape or policy changes. A stale preference
+// is still subject to the actual complete-tile and safety checks.
+inline dynamic_options preselect_dynamic(dynamic_domain d, dynamic_options options) {
+    if (!dispatch_detail::valid_shape(d.rows, d.cols) || d.depth < 0 || d.depth > INT32_MAX ||
+        options.mode != schedule::policy::automatic ||
+        !schedule::register_detail::valid_resources(options.resources))
+        throw std::invalid_argument("Expected bounded dimensions and automatic policy");
+    options.tile = dispatch_detail::complete_tile(int(d.rows), int(d.cols), int(d.depth), options.resources);
+    options.mode = options.tile.rows ? schedule::policy::explicit_tile : schedule::policy::original;
+    return options;
+}
 
 // Call a dense implementation once. No probe on an original-policy path.
 // A dynamic tile implementation must cover both tails and all K, just as the
@@ -165,7 +185,8 @@ dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_inp
         !valid_shape(domain.rows, domain.cols)) return result;
     if ((options.mode != policy::original && options.mode != policy::automatic &&
          options.mode != policy::explicit_tile) ||
-        (options.mode == policy::explicit_tile && !prebuilt(options.tile))) {
+        (options.mode == policy::explicit_tile && !prebuilt(options.tile)) ||
+        (options.mode == policy::automatic && !schedule::register_detail::valid_resources(options.resources))) {
         result.reason = "invalid-policy-or-tile";
         return result;
     }
@@ -218,7 +239,8 @@ dynamic_result dispatch_2d(dynamic_domain domain, const std::array<projected_inp
             auto tile = options.tile;
             if (options.mode == policy::automatic) {
                 try {
-                    tile = complete_tile(int(domain.rows), int(domain.cols), int(domain.depth));
+                    tile = complete_tile(int(domain.rows), int(domain.cols), int(domain.depth),
+                                         options.resources);
                 } catch (const std::bad_alloc &) {
                     return {dynamic_path::invalid, "ranking-allocation", -ENOMEM};
                 }

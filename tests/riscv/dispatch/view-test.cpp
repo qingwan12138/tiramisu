@@ -173,9 +173,37 @@ void choices() {
         auto chosen = detail::complete_tile(m, n, k);
         check(chosen.rows == best->tile.rows && chosen.groups == best->tile.groups,
               "automatic request missed the cheapest complete tile");
+        rt::dynamic_options options;
+        options.mode = sch::policy::automatic;
+        options.reads_initial_output = true;
+        auto once = rt::preselect_dynamic({m,n,k}, options);
+        check(once.tile.rows == chosen.rows && once.tile.groups == chosen.groups &&
+              once.reads_initial_output && once.contract == options.contract &&
+              once.mode == (chosen.rows ? sch::policy::explicit_tile : sch::policy::original),
+              "preselection changed the contract");
         ++cases;
     }
     check(cases == 11600, "selection coverage");
+    rt::dynamic_options pressure;
+    pressure.mode = sch::policy::automatic;
+    pressure.resources.cell_reads = 32;
+    check(rt::preselect_dynamic({64,64,64}, pressure).mode == sch::policy::original,
+          "ignored resource pressure");
+    pressure.resources.lmul = 3;
+    bool invalid = false;
+    try { rt::preselect_dynamic({64,64,64}, pressure); }
+    catch (const std::invalid_argument &) { invalid = true; }
+    check(invalid, "invalid resources accepted");
+    auto rejected = [](rt::dynamic_domain shape, sch::policy mode) {
+        rt::dynamic_options opts;
+        opts.mode = mode;
+        try { rt::preselect_dynamic(shape, opts); }
+        catch (const std::invalid_argument &) { return true; }
+        return false;
+    };
+    check(rejected({INT32_MAX, 16, 1}, sch::policy::automatic) &&
+          rejected({3, 9, -1}, sch::policy::automatic) &&
+          rejected({3, 9, 1}, sch::policy::explicit_tile), "preselection should reject");
     std::printf("PASS: %d feasible dynamic tile decisions\n", cases);
 }
 }  // namespace

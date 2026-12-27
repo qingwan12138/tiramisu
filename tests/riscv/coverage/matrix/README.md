@@ -28,6 +28,11 @@ uses the emitted C `_argv` interface and verifies target features, argument
 roles, types and ranks before each call. Build checks cover the ELF ABI,
 runtime definitions, scalar instructions, vector stores at full widths,
 and a QEMU translation trace for the linked vector schedule.
+The X100 disassembly audit rejects unordered floating-point horizontal
+sums, including widening forms and older aliases. Run
+`python3 -I matrix.py --self-test` in this directory to exercise the
+rejection tests without building. The build also runs `oracle-test.cpp`
+on the host to reject a finite sentinel and a deliberately reordered sum.
 
 The host reference uses the explicit x86-64 Linux baseline for both the
 generator's output and the caller. Each host object must carry this target
@@ -117,8 +122,10 @@ are outside this scope.
 
 Each argument has two inaccessible guard pages. Separate runs place its
 payload against each end. Inputs are read-only and outputs use sentinels.
-Two consecutive calls reuse each allocation. Seeded updates apply the
-initial scaling once per invocation. The finite floating tests use exact
+Floating outputs with finite expectations start each call with quiet NaNs.
+The IEEE cases use two finite markers outside their result set because
+NaN is a valid result there. Two consecutive calls reuse each allocation.
+Seeded updates apply the initial scaling once per invocation. The finite floating tests use exact
 dyadic samples and mixed-sign elevenths. Seed 3119 gains 7 at the end
 guard, 19 for fractional samples and the input ordinal within a case.
 The pointwise and layout families use their own deterministic integer
@@ -128,3 +135,23 @@ depth d through every stage. Addition takes the larger input depth plus
 one and multiplication takes their sum plus one. The absolute error bound
 is M × dε / (1 − dε) with the tested type's machine epsilon, including
 headroom for long-double rounding. Exact cases require equality.
+
+## Ordered arithmetic
+
+All 20 IEEE, reduction, linear algebra and neighborhood cases request
+StrictFloat on all three targets. The caller checks the target metadata.
+The 16 non-IEEE cases involving sums have additional inputs in `order.h`.
+These are extra calls to the same generated functions, with the same
+manifest and case IDs. Finite min and max use the original exact checks.
+
+For precision p including the leading bit, the cancellation inputs use
+H = 2^(p+1) and the sequence H, 1, −H, 1. Under round-to-nearest, a
+left-to-right sum returns 1. Cancelling the large terms first returns 2.
+Scaled GEMM uses 1.5 times each term and must return 1.5 for a zero seed.
+Test both ends of K, including the short-column GEMM. Exercise each
+intermediate product and the final sum separately for ATAX, 2mm and 3mm.
+For the stencils, the four neighbors of the central point carry the
+sequence. Compare the entire output with a stepwise FP32 reference.
+The caller disables contraction. These inputs require exact equality and
+complement the error-bound checks. They can detect reassociation on the
+tested paths without proving the order of every possible expression.

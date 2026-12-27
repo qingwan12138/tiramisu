@@ -3,6 +3,7 @@
 #include <type_traits>
 #include "guard.h"
 #include "spec.h"
+#include "order.h"
 #include "kernels.inc"
 
 #if defined(__x86_64__) && !defined(__riscv)
@@ -135,7 +136,8 @@ void ieee(const Spec &s, Kernel fn, bool end) {
         return x == y && (y != 0 || std::signbit(x) == std::signbit(y));
     };
     for (int pass = 0; pass < 2; ++pass) {
-        for (auto *v : {&copy, &product, &sum}) v->poison(pass);
+        // NaN is a legitimate result here. Neither marker is an IEEE case result.
+        for (auto *v : {&copy, &product, &sum}) v->fill(pass ? T(29) : T(-23));
         call(fn, {&a, &b, &copy, &product, &sum});
         for (int i = 0; i < s.m; ++i) {
             T expected = 0;
@@ -396,6 +398,7 @@ void run(const Spec &s, Kernel fn, bool end) {
         else if (s.op == "conv2d" || s.op == "depthwise") convolution(s, fn, end, fraction, seed);
         else throw std::runtime_error("unsupported operation");
     }
+    order::run(s, fn, end);
 }
 
 int suite(const char *name, const Kernel (&table)[count_cases], std::string_view selected) {
@@ -420,7 +423,7 @@ int suite(const char *name, const Kernel (&table)[count_cases], std::string_view
                   "unexpected vector feature");
             check((target.find("-no_runtime") != std::string::npos) == (i != 0 || std::string_view(name) == "x100"),
                   "unexpected runtime feature");
-            check((target.find("-strict_float") != std::string::npos) == (s.family == "ieee"),
+            check((target.find("-strict_float") != std::string::npos) == s.strict_float(),
                   "unexpected floating point mode");
             run(s, fn, false);
             end = true;

@@ -71,4 +71,44 @@ for bits in 0 128 256 512; do
 done
 python3 -I "$src/check-path.py"
 mkdir board
-cp check_dynamic "$src"/README.md board/
+sha=$(git -C "$root" rev-parse HEAD)
+rvflags=("${flags[@]}" -march=rv64gc -mabi=lp64d -static)
+"$rv" "${rvflags[@]}" -DDYNAMIC_VALIDATE_ONLY "$src/measure.cpp" "${objects[@]}" "$runtime" \
+    "${libs[@]}" -o check_cost
+"$rv" "${rvflags[@]}" -DDYNAMIC_SHA=\"$sha\" -c "$src/measure.cpp" -o driver.o
+{
+    echo "Tiramisu $sha"
+    "$rv" --version
+    riscv64-linux-gnu-ld --version
+    sha256sum driver.o "${objects[@]}" "$runtime"
+} > board/driver-inputs.txt
+digest=$(sha256sum board/driver-inputs.txt | cut -d' ' -f1)
+printf 'extern "C" const char dynamic_inputs[] = "%s";\n' "$digest" > identity.cpp
+"$rv" "${rvflags[@]}" driver.o identity.cpp "${objects[@]}" "$runtime" "${libs[@]}" -o board/bench_dynamic
+riscv64-linux-gnu-nm --defined-only board/bench_dynamic > cost-symbols.txt
+[[ $(grep -Ec ' halide_malloc$' cost-symbols.txt) == 1 ]]
+for symbol in _start main; do
+    riscv64-linux-gnu-objdump -d --disassemble="$symbol" board/bench_dynamic > "cost-$symbol.asm"
+    grep -Fq "<$symbol>:" "cost-$symbol.asm"
+    ! grep -Eq '[[:space:]]v[a-z0-9_.]+[[:space:]]' "cost-$symbol.asm" || exit 1
+done
+expect() {
+    local expected=$1 rc=0
+    shift
+    "$@" || rc=$?
+    [[ $rc == "$expected" ]]
+}
+cpu=rv64,v=true,vext_spec=v1.0,elen=64
+expect 77 "$qemu" -cpu rv64,v=false ./check_cost
+expect 77 "$qemu" -cpu "$cpu,vlen=128" ./check_cost
+expect 2 "$qemu" -cpu "$cpu,vlen=256" ./check_cost --measure
+expect 77 "$qemu" -cpu rv64,v=false board/bench_dynamic
+for bits in 256 512; do
+    "$qemu" -cpu "$cpu,vlen=$bits" ./check_cost > "cost-$bits.csv"
+done
+cmp cost-256.csv cost-512.csv
+cp cost-256.csv board/profiles.csv
+python3 -I "$src/report-dynamic.py" --self-test
+python3 -I "$src/report-dynamic.py" --check-profiles board/profiles.csv
+cp check_dynamic "$src"/{README.md,report-dynamic.py} board/
+echo "PASS: dynamic-cost-v1 profiles SHA256 $(sha256sum board/profiles.csv | cut -d' ' -f1) driver $digest"

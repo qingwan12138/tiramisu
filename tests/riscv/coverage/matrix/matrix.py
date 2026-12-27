@@ -26,11 +26,33 @@ DIGEST = "10ff5eff8c2cc1ecdf2ffe0c97b757b361ba732ca996f86f23a6cc99a6fd19d3"
 TARGETS = ("host", "rv64", "x100")
 PROBE = "pt_i16_15"
 RUNS = (("host", 0), ("rv64", 0), ("rv64", 128), ("x100", 256), ("x100", 512))
+STRICT_FAMILIES = {"ieee", "reduce", "linear", "local"}
+UNORDERED = re.compile(r"\bvfw?red(?:u)?sum\.vs\b")
 
 
 def require(ok, why):
     if not ok:
         raise ValueError(why)
+
+
+def check_reductions(asm):
+    # Both the current name and the older vfredsum spelling are unordered.
+    # Ordered horizontal sums and separate vmul/vadd instructions are valid.
+    bad = UNORDERED.search(asm)
+    if bad:
+        raise ValueError(f"unordered floating-point reduction {bad[0]}")
+
+
+def self_test():
+    from unittest import TestCase
+    test = TestCase()
+    for op in ("vfredusum", "vfredsum", "vfwredusum", "vfwredsum"):
+        test.assertRaises(ValueError, check_reductions, f"   104: {op}.vs v8, v9, v10")
+    check_reductions(" 104: vfredosum.vs v1,v2,v3\n 108: vfwredosum.vs v4,v5,v6")
+    check_reductions(" 104: vfmul.vv v8,v9,v10\n 108: vfadd.vv v1,v2,v3")
+    _, rows = manifest()
+    test.assertEqual(sum(row["family"] in STRICT_FAMILIES for row in rows), 20)
+    print("PASS: matrix-v1 strict families and unordered reduction rejection")
 
 
 def manifest():
@@ -128,12 +150,14 @@ def audit(path, row, target, runtime):
         path.with_suffix(".target.txt").write_text(name + "\n")
         if target == "host":
             expected = "x86-64-linux" + ("" if runtime else "-no_runtime")
-            if row["family"] == "ieee":
+            if row["family"] in STRICT_FAMILIES:
                 expected += "-strict_float"
             require(name == expected, f"unexpected host ISA {name}")
             require(not re.search(r":\s+v[a-z]|\b[yz]mm[0-9]", asm), "AVX on baseline host")
     if target == "rv64":
         require(not re.search(r":\s+v[a-z]", asm), "unexpected vector instruction")
+    if target == "x100":
+        check_reductions(asm)
     if target == "x100" and row["family"] == "point":
         bits = int(row["dtype"][1:])
         if int(row["n"]) >= 256 // bits:
@@ -423,6 +447,7 @@ def report(out, rows, objects, results, verified):
 
 def build(out):
     raw, rows = manifest()
+    self_test()
     jobs = int(os.getenv("JOBS", "2"))
     require(jobs > 0, "JOBS must be positive")
     board = out / "board"
@@ -442,6 +467,11 @@ def build(out):
     objects, results, verified, built = [], {}, {}, {}
     report(out, rows, objects, results, verified)
     print(f"matrix-v1 frozen {len(rows)} cases per target, SHA256 {DIGEST}", flush=True)
+    compile_file(out / "oracle-compile.log",
+                 [CXX, "-std=c++17", "-march=x86-64", "-O2", "-ffp-contract=off",
+                  "-I", DEPS / "include", "-I", out, SRC / "oracle-test.cpp",
+                  "-o", out / "oracle-test"], out)
+    compile_file(out / "oracle.log", [out / "oracle-test"], out)
     compile_file(out / "compile.log",
                  [CXX, "-std=c++17", "-O2", "-I", HOST / "include", "-I", DEPS / "include",
                   "-I", out, SRC / "generator.cpp", "-L", HOST / "lib", "-L", DEPS / "lib",
@@ -487,9 +517,11 @@ def build(out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--board-log":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "--board-log":
         verify_board(Path(sys.argv[2]), manifest()[1], sys.argv[3] if len(sys.argv) == 4 else None)
     elif len(sys.argv) == 2 and Path(sys.argv[1]).is_absolute():
         sys.exit(build(Path(sys.argv[1])))
     else:
-        sys.exit("Usage: matrix.py ABSOLUTE_OUTPUT_DIRECTORY | --board-log PATH [COMMIT]")
+        sys.exit("Usage: matrix.py ABSOLUTE_OUTPUT_DIRECTORY | --board-log PATH [COMMIT] | --self-test")

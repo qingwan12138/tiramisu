@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -90,7 +91,11 @@ struct Buffer : Memory {
         return data()[index];
     }
     void fill(T v) { std::fill_n(data(), size, v); }
-    void poison(int call) { std::memset(data(), call ? 0x96 : 0x69, size_t(size) * sizeof(T)); }
+    void poison(int call) {
+        // A repeated low-magnitude byte pattern can fit an interval around zero.
+        if constexpr (std::is_floating_point_v<T>) fill(std::numeric_limits<T>::quiet_NaN());
+        else std::memset(data(), call ? 0x96 : 0x69, size_t(size) * sizeof(T));
+    }
 };
 
 struct Kernel {
