@@ -157,7 +157,7 @@ for i in 1 2 3; do
         --samples "measurements/$i.csv" "measurements/$i.log"
 done
 python3 -I report-parallel.py --self-test
-python3 -I report-parallel.py "${identity[@]}" measurements/{1,2,3}.csv
+python3 -I report-parallel.py --strict "${identity[@]}" measurements/{1,2,3}.csv
 ~~~
 
 The log check requires the complete ordered matrix, both fallback checks,
@@ -167,6 +167,16 @@ every raw batch via the adjacent report-parallel.py and matches the run ID,
 CPU order, kernel, governors, validation of both inputs and the final CPU
 probes. Keep the two trusted scripts together. Confirm actual hardware
 and zero exit status independently.
+
+Use --strict for scaling reports. It requires the trusted kit and driver
+digests, expected CPU list, at least three distinct processes, multiple
+CPUs, and known kernel and governors. It exits with an error before
+printing any CSV when these conditions fail. Omitting --strict permits
+smaller diagnostic series and reports missing prerequisites on stderr.
+Both modes reject malformed data, changed environments, repeated run
+IDs and copies of a full elapsed-time series under different IDs.
+The scaling reporter reads only the CSV files. Check each paired log
+with verify-log.py as shown above before using the aggregate rows.
 
 The driver-inputs.txt manifest binds the driver,
 two kernels and runtime objects, flags, compiler and linker versions.

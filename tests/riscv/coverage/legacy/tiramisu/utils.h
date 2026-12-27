@@ -11,6 +11,16 @@ inline void init_buffer(Halide::Buffer<T> &buf, T val) {
     buf.fill(val);
 }
 template<typename T>
+inline void prepare_output(Halide::Buffer<T> &out, const Halide::Buffer<T> &reference,
+                           bool initialized) {
+    // Only for full writes with independent references. Keep existing data
+    // unless it would already pass. Never read an uninitialized output.
+    out.for_each_element([&](const int *p) {
+        if (!initialized || out(p) == reference(p))
+            out(p) = reference(p) == T(0xa5) ? T(0) : T(0xa5);
+    });
+}
+template<typename T>
 inline void print_buffer(const Halide::Buffer<T> &buf) {
     buf.for_each_element([&](const int *p) { std::cout << +buf(p) << ' '; });
     std::cout << '\n';

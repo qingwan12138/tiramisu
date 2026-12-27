@@ -54,6 +54,7 @@ probe() {
     echo "$mode,$rc" | tee -a status.csv
     if (( rc == 0 )); then
         readelf -hA "$mode.o" > "$mode.elf"
+        grep -Eq 'Class: +ELF64' "$mode.elf"
         llvm-objdump-18 -d --mattr=+m,+a,+f,+d,+c,+v "$mode.o" > "$mode.asm"
         grep -Eq 'Machine: +RISC-V' "$mode.elf"
         grep -Fq 'double-float ABI' "$mode.elf"

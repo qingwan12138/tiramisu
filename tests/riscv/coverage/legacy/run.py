@@ -15,6 +15,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from inventory import HERE, TESTS, checked, clean, inputs
+from oracles import RECHECK, comparisons, host_test, strengthen
 
 ROOT = TESTS.parent
 HOST = ROOT / "build/host-install"
@@ -46,22 +47,15 @@ def adapt(row):
     if key in {"183", "184"}:
         # Negative legality assertions. Original drivers leave the input unspecified.
         wrapper = wrapper.replace("checked_aot(", "output_buf0.fill(2);\n    checked_aot(")
-    if key == "196":
-        wrapper = wrapper.replace("return 0;", """
-    for (int i = 0; i < NN; ++i)
-        for (int j = 0; j < MM; ++j)
-            reference_buf(j, i) = i >= 1 && j >= 3 ? 7 : 13;
-    compare_buffers("test_196", output_buf, reference_buf);
-    return 0;""")
-    return code, wrapper
+    return code, strengthen(row, wrapper)
 
 
 def check_output(row, target, output):
     if " failed." in output or "Error:" in output:
         raise ValueError("diagnostic in wrapper output")
-    if target == "rv64" and output.count("AOT call succeeded") != row["calls"]:
+    if target != "host" and output.count("AOT call succeeded") != row["calls"]:
         raise ValueError("missing AOT call")
-    expected = row["comparisons"] + int(row["id"] == "196" and target == "rv64")
+    expected = row["comparisons"] if target == "host" else comparisons(row)
     if output.count(" succeeded.") != expected:
         raise ValueError("missing comparison")
 
@@ -74,15 +68,15 @@ def check_elf(text):
         raise ValueError("not a scalar LP64D image")
 
 
-def invoke(cwd, log, argv, timeout=180):
+def invoke(cwd, log, argv, timeout=180, expected=0):
     with log.open("w", encoding="utf8") as f:
         f.write("$ " + " ".join(map(str, argv)) + "\n")
         f.flush()
         status = subprocess.run(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
                                 timeout=timeout).returncode
         f.write(f"\nexit={status}\n")
-    if status:
-        raise RuntimeError(f"{log.stem}: exit {status}")
+    if status != expected:
+        raise RuntimeError(f"{log.stem}: exit {status}, expected {expected}")
     return log.read_text(errors="replace")
 
 
@@ -144,16 +138,22 @@ def build(work, rows):
             log = invoke(place, place / "run.log", run)
             phase = "oracle"
             check_output(row, target, log)
-            if target == "host" and key == "196":
-                # The baseline host wrapper returns success even if only the
-                # first three of nine rows are written. Check that same object.
-                phase = "host-border"
+            if target == "host" and key in RECHECK:
+                # The original host wrapper has already run. Link the same
+                # object into a separate positive and missing-write test.
+                phase = "host-oracle"
                 stronger = place / "checked.cpp"
-                stronger.write_text(adapt(row)[1])
+                source, faults = host_test(key, adapt(row)[1])
+                stronger.write_text(source)
                 invoke(place, place / "checked-link.log",
-                       ["g++", "-std=c++17", f"-I{HERE}", f"-I{TESTS}", f"-I{DEP}/include",
+                       ["g++", "-std=c++17", "-O2", f"-I{HERE}", f"-I{TESTS}", f"-I{DEP}/include",
                         stronger, output, "-pthread", "-ldl", "-lm", "-o", "checked"])
-                check_output(row, "rv64", invoke(place, place / "checked.log", ["./checked"]))
+                check_output(row, "checked", invoke(place, place / "checked.log", ["./checked"]))
+                for name in faults:
+                    phase = "missing-write-" + name
+                    log = invoke(place, place / (phase + ".log"), ["./checked", name], expected=1)
+                    if " expected " not in log or " got " not in log:
+                        raise ValueError("missing comparison diagnostic after write injection")
             if target == "rv64":
                 shutil.copy2(exe, board / ("test_" + key))
             return key, target, "PASS", hashlib.sha256(exe.read_bytes()).hexdigest()
@@ -179,8 +179,7 @@ def build(work, rows):
             failed |= total != len(rows)
     with (board / "expected.txt").open("w") as f:
         for row in rows:
-            n = row["comparisons"] + int(row["id"] == "196")
-            print(row["id"], row["calls"], n, file=f)
+            print(row["id"], row["calls"], comparisons(row), file=f)
     shutil.copy2(HERE / "run.sh", board)
     return int(failed)
 
@@ -188,7 +187,9 @@ def build(work, rows):
 if __name__ == "__main__":
     rows = checked()
     for item in rows:
-        adapt(item)
+        source = adapt(item)[1]
+        if item["id"] in RECHECK:
+            host_test(item["id"], source)
     if sys.argv[1:] == ["--check"]:
         print(f"Validated {len(rows)} frozen test adaptations")
     elif len(sys.argv) == 2 and Path(sys.argv[1]).is_absolute():

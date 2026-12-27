@@ -79,6 +79,14 @@ def stats(values):
     return center, median(abs(value - center) for value in values)
 
 
+def scaling_ready(runs, kit, driver, cpus):
+    """Distinguish a useful diagnostic from a fully matched scaling series."""
+    identity = runs[0][0]
+    return (len(runs) >= 3 and "|" in identity[4] and identity[6] != "unknown" and
+            "unknown" not in identity[7].split("|") and
+            kit == identity[2] and driver == identity[8] and cpus == identity[4].replace("|", ","))
+
+
 def summarize(runs):
     seen_runs, seen_series = set(), set()
     for identity, run_id, samples in runs:
@@ -129,6 +137,17 @@ def self_test():
         return read(StringIO("".join(",".join(line) + "\n" for line in table)), commit)
 
     run = parse(rows)
+    expected = [identity[2], identity[8], identity[4].replace("|", ",")]
+    check.assertFalse(scaling_ready([run], *expected))
+    for i in range(3):
+        missing = expected.copy()
+        missing[i] = None
+        check.assertFalse(scaling_ready([run] * 3, *missing))
+    check.assertTrue(scaling_ready([run] * 3, *expected))
+    for column, value in [(6, "unknown"), (7, "test|unknown|test|test|test|test|test|test")]:
+        altered = identity.copy()
+        altered[column] = value
+        check.assertFalse(scaling_ready([(altered, run[1], run[2])] * 3, *expected))
     check.assertEqual(len(rows), 193)
     check.assertEqual(counts(1), [1])
     check.assertEqual(counts(3), [1, 2, 3])
@@ -171,17 +190,26 @@ def self_test():
     print("PASS: parallel-v1 identity, ordering, paired statistics and malformed records")
 
 
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"repeated {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--commit", help="full lowercase Git SHA")
-    parser.add_argument("--kit-sha256", help="expected X100-SHA256SUMS digest")
-    parser.add_argument("--driver-sha256", help="expected driver-inputs.txt digest")
-    parser.add_argument("--cpus", help="expected ascending Linux CPU IDs separated by commas")
+    parser.add_argument("--strict", action="store_true", help="reject diagnostic-only input")
+    parser.add_argument("--commit", action=Once, help="full lowercase Git SHA")
+    parser.add_argument("--kit-sha256", action=Once, help="expected X100-SHA256SUMS digest")
+    parser.add_argument("--driver-sha256", action=Once, help="expected driver-inputs.txt digest")
+    parser.add_argument("--cpus", action=Once, help="expected ascending Linux CPU IDs separated by commas")
     parser.add_argument("files", nargs="*", type=Path)
     args = parser.parse_args()
     if args.self_test:
-        if args.files or args.commit or args.kit_sha256 or args.driver_sha256 or args.cpus:
+        if args.strict or args.files or any(v is not None for v in
+                                            (args.commit, args.kit_sha256, args.driver_sha256, args.cpus)):
             parser.error("--self-test does not accept board records")
         self_test()
         return
@@ -200,9 +228,12 @@ def main():
         rows = list(summarize(runs))
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))
-    if len(runs) < 3 or "|" not in runs[0][0][4] or "unknown" in runs[0][0][7].split("|"):
-        print("Diagnostic only. Require three processes, multiple CPUs and known governors for scaling.",
-              file=sys.stderr)
+    if not scaling_ready(runs, args.kit_sha256, args.driver_sha256, args.cpus):
+        reason = ("Scaling requires --kit-sha256, --driver-sha256, --cpus, at least three processes, "
+                  "multiple CPUs and known kernel and governors.")
+        if args.strict:
+            parser.error(reason)
+        print("Diagnostic only.", reason, file=sys.stderr)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("run", "m", "n", "k", "threads", "median_ns", "mad_ns", "paired_t1_tp",
                      "speedup_mad", "efficiency", "gflop_s", "max_mean_active", "imbalance_mad"))

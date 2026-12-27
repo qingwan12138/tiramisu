@@ -45,7 +45,33 @@ reporter on the workstation. Freeze the old choice before collecting runs 4–6.
 ~~~bash
 python3 -I report-select.py --commit "$sha" --cpu "$cpu" --freeze fixed.json 1.csv 2.csv 3.csv
 python3 -I report-select.py --commit "$sha" --cpu "$cpu" --frozen fixed.json {1..6}.csv > report.csv
+python3 -I report-select.py --commit "$sha" --cpu "$cpu" --by-process --frozen fixed.json {1..6}.csv > processes.csv
 ~~~
+
+The reporter reads the matching plans.csv next to the script by default.
+Use --plans to name a separate verified copy. It checks all 88 requests,
+policy versions, tile dimensions, choices, build metrics and object digests.
+Each raw file must contain exactly 2,112 batches in the expected order.
+Keep the CPU, kernel and governor fixed and known for both phases. Repeated
+run IDs and repeated full timing series are rejected across both phases.
+Keep fixed.json unchanged. It records the three initial file digests,
+environment, plan digest and fastest old schedule per shape.
+
+The default CSV uses first and retest in the phase column. The optional
+--by-process report uses the run ID there and reports each process's
+median and within-process MAD. Its between-process MAD is zero by
+construction. A per-process passes flag is only a diagnostic. The
+two-phase timing decision appears on stderr of the default report.
+Latency change is 100 times the reciprocal paired speedup minus 100.
+Positive values indicate a regression. For the worst process apply the
+same formula to worst_process, the smallest process median speedup.
+
+The CSV alone cannot establish hardware provenance, the order of the
+experiments or successful correctness checks. Verify the package digest,
+the zero exit status and the matching stderr from every process. Require
+all 88 named checks and the final marker with the expected plan digest.
+Retain the host and board environment records separately. A timing
+threshold alone cannot authorize a default change.
 
 The CI evidence archive includes `plans.csv` (object/text bytes, generation
 time in nanoseconds and generator peak RSS in KiB per object), the plan

@@ -1,9 +1,15 @@
 # Optional RVV register blocking for independent FP32 reductions
 
-The v1 experiment uses the installed Tiramisu C++ API. Include
-`register_block.h` from this directory in the host generator. This helper
+Include `<tiramisu/schedule/register_block.h>` from the installed package.
+The old `register_block.h` in this directory forwards to that header.
+This v1 helper
 constructs a schedule before lowering. It does not change any existing
 schedule or the default target. See `block_generator.cpp` for the full call.
+
+For checked, ordered reductions use [the planner](planner/README.md) and
+[the static selection experiment](selection/README.md). The legacy v1
+driver preserves its original floating point contract, which can permit
+reassociation in residual loops. Keep its timing series separate.
 
 ## Contract
 

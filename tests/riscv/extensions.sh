@@ -16,6 +16,7 @@ git diff --quiet HEAD --
 mkdir "$stage" "$ready"
 mkdir "$stage"/{evidence,board}
 [[ $# -gt 0 ]]
+python3 -I "$src/check-apps.py" --self-test
 {
     echo "Tiramisu $sha"
     echo "Halide $(git rev-parse HEAD:3rdParty/Halide)"

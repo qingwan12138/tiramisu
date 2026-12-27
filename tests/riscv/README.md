@@ -1,5 +1,9 @@
 # RV64 Linux ahead-of-time compilation
 
+See [CPU AOT support and validation](SUPPORT.md) for the supported profiles,
+installed scheduling and dispatch APIs, coverage manifests, application
+packages, opt-in parallelism, limitations and rollback procedure.
+
 Tiramisu and Halide run on an x86-64 Linux host. LLVM emits RV64GC objects
 using the LP64D ABI. A RISC-V linker combines them with a small C++ harness.
 The resulting executable runs without the host compiler libraries. These
@@ -10,7 +14,8 @@ LLVM 14 build, RVV 1.0 tests and vector board package.
 ## Try the board package
 
 The **RISC-V AOT** workflow on the `riscv` branch publishes the
-`rv64gc-lp64d` artifact after both sets of correctness checks pass.
+`rv64gc-lp64d` artifact after scalar validation. Check the matching X100
+and application jobs independently before claiming full coverage.
 Extract the GitHub artifact and copy its tarball to an RV64GC Linux board.
 In an empty directory on the board, run
 
@@ -55,9 +60,11 @@ This writes `add.o` and `add.o.h`. The same overload is available on
 `tiramisu::function`. Use a `Halide::Target` object, since a bare string
 literal can select the historical Boolean CUDA argument. The caller
 controls the full feature set. For instance, use
-`rv64.with_feature(Target::LargeBuffers)` when needed. AOT requires a
-known OS and architecture, a 32- or 64-bit width and a backend compiled
-into Halide. The JIT feature is rejected.
+`rv64.with_feature(Target::LargeBuffers)` when needed. The RISC-V CPU
+profile requires 64-bit Linux, LP64D and a matching backend. Use
+`tiramisu::supports_riscv_cpu_target(rv64)` to check the requested
+feature set before code generation. JIT, RV32 and host-only features
+are rejected on this path.
 
 The existing low-level call
 `f.gen_halide_obj("add.o", rv64.os, rv64.arch, rv64.bits)` uses the

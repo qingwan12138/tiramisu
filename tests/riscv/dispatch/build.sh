@@ -80,7 +80,8 @@ rvflags=("${flags[@]}" -march=rv64gc -mabi=lp64d -static)
     echo "Tiramisu $sha"
     "$rv" --version
     riscv64-linux-gnu-ld --version
-    sha256sum driver.o "${objects[@]}" "$runtime"
+    sha256sum driver.o "${objects[@]}"
+    (cd "$(dirname "$runtime")"; sha256sum gemm_plain_scalar.o)
 } > board/driver-inputs.txt
 digest=$(sha256sum board/driver-inputs.txt | cut -d' ' -f1)
 printf 'extern "C" const char dynamic_inputs[] = "%s";\n' "$digest" > identity.cpp

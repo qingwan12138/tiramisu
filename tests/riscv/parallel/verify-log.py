@@ -129,15 +129,22 @@ def self_test():
     print("PASS: parallel-v1 complete team matrix, exclusions, restarts and paired log identity")
 
 
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"repeated {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--commit", help="full lowercase Git SHA")
-    parser.add_argument("--kit-sha256", help="expected X100-SHA256SUMS digest")
-    parser.add_argument("--driver-sha256", help="expected driver-inputs.txt digest")
-    parser.add_argument("--cpus", help="expected ascending Linux CPU IDs separated by commas")
-    parser.add_argument("--excluded", type=int, help="first CPU outside the inherited mask")
-    parser.add_argument("--samples", type=Path, help="raw CSV from the same --measure process")
+    parser.add_argument("--commit", action=Once, help="full lowercase Git SHA")
+    parser.add_argument("--kit-sha256", action=Once, help="expected X100-SHA256SUMS digest")
+    parser.add_argument("--driver-sha256", action=Once, help="expected driver-inputs.txt digest")
+    parser.add_argument("--cpus", action=Once, help="expected ascending Linux CPU IDs separated by commas")
+    parser.add_argument("--excluded", action=Once, type=int, help="first CPU outside the inherited mask")
+    parser.add_argument("--samples", action=Once, type=Path, help="raw CSV from the same --measure process")
     parser.add_argument("log", type=Path, nargs="?", help="stderr of one successful process")
     args = parser.parse_args()
     if args.self_test:
