@@ -394,8 +394,8 @@ void tiramisu::computation::rename_computation(std::string new_name)
         if (pd.first == old_name)
             pd.first = new_name;
     for (auto &pd : this->get_function()->vector_dimensions)
-        if (std::get<0>(pd) == old_name)
-            std::get<0>(pd) = new_name;
+        if (pd.name == old_name)
+            pd.name = new_name;
 
     DEBUG_INDENT(-4);
 }
@@ -1224,6 +1224,24 @@ tiramisu::computation *computation::store_at(tiramisu::computation &comp,
     return allocation;
 }
 
+std::shared_ptr<isl_map> computation::vector_coordinates(int level) const
+{
+    // Compare iteration coordinates, independent of statement renaming,
+    // static ordering, duplicate IDs and padding added by align_schedules().
+    const int last = loop_level_into_dynamic_dimension(level);
+    const int count = isl_map_dim(get_schedule(), isl_dim_out);
+    if (count <= last)
+        return {};
+    auto *map = isl_map_copy(get_schedule());
+    map = isl_map_project_out(map, isl_dim_out, last + 1, count - last - 1);
+    for (int d = last - 1; d > 0; d -= 2)
+        map = isl_map_project_out(map, isl_dim_out, d, 1);
+    map = isl_map_project_out(map, isl_dim_out, 0, 1);
+    map = isl_map_reset_tuple_id(map, isl_dim_in);
+    map = isl_map_reset_tuple_id(map, isl_dim_out);
+    return std::shared_ptr<isl_map>(map, isl_map_free);
+}
+
 bool computation::vectorize(var L, const Halide::Target &target)
 {
     // Blocks have no schedule or result type of their own.
@@ -1252,7 +1270,7 @@ bool computation::vectorize(var L, const Halide::Target &target)
         return false;
     const int level = dynamic_dimension_into_loop_level(dim);
     // Splitting would move existing inner tags to the wrong loop level.
-    const auto *f = get_function();
+    auto *f = get_function();
     const int levels = get_loop_levels_number();
     for (int l = level; l < levels; ++l) {
         if (f->should_vectorize(get_name(), l) || f->should_unroll(get_name(), l) ||
@@ -1290,10 +1308,19 @@ bool computation::vectorize(var L, const Halide::Target &target)
     isl_set_free(last);
     if (comparison < 0)
         return false;
+    const auto tags = f->vector_dimensions.size();
     if (comparison == 0)
         tag_vector_level(level, lanes);
     else
         vectorize(L, lanes);
+    if (target.arch == Halide::Target::RISCV) {
+        if (f->vector_dimensions.size() != tags + 1)
+            ERROR("Expected one vector tag for " << get_name(), true);
+        auto &tag = f->vector_dimensions.back();
+        tag.coordinates = get_update(0).vector_coordinates(tag.level);
+        if (!tag.coordinates)
+            ERROR("Cannot identify vector axis for " << tag.name, true);
+    }
     return true;
 }
 

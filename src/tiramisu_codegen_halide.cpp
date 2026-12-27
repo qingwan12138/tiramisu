@@ -2184,12 +2184,6 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
 
                         int vector_length = fct.get_vector_length(tagged_stmts[tt].first, level);
 
-                        for (auto vd: fct.vector_dimensions) {
-                            DEBUG(3, "stmt = " + std::get<0>(vd) + ", level = " +
-                                     std::to_string(std::get<1>(vd)) + ", length = " +
-                                     std::to_string(std::get<2>(vd)));
-                        }
-
                         DEBUG(3, tiramisu::str_dump("Tagged statements (before removing this tagged stmt):"));
                         size_t tttt = 0;
                         while (tttt < tagged_stmts.size()) {
@@ -2212,6 +2206,17 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                             ERROR("Vector width " << vector_length << " does not match loop extent " << extent
                                   << " for " << tagged_stmts[tt].first << " at level " << level
                                   << ". Apply interchange and tiling before vectorize().", true);
+                        }
+                        for (const auto &tag : fct.vector_dimensions) {
+                            if (tag.name != tagged_stmts[tt].first || tag.level != level || !tag.coordinates)
+                                continue;
+                            const auto stages = fct.get_computation_by_name(tag.name);
+                            const auto current = stages.size() == 1 ?
+                                stages.front()->vector_coordinates(level) : nullptr;
+                            if (!current || isl_map_is_equal(tag.coordinates.get(), current.get()) != isl_bool_true) {
+                                ERROR("Vector axis changed for " << tag.name << " at level " << level
+                                      << ". Apply interchange and tiling before vectorize().", true);
+                            }
                         }
                         if (signed_extent || unsigned_extent) {
                             fortype = Halide::Internal::ForType::Vectorized;

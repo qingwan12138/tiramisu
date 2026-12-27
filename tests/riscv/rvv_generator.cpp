@@ -54,14 +54,15 @@ void check_fallbacks(const Halide::Target &target) {
     }
 }
 
-void stale_vector_tag(const std::string &name, const Halide::Target &target, int height) {
+void stale_vector_tag(const std::string &name, const Halide::Target &target, int height, bool restore = false) {
     var i("i", 0, height), j("j", 0, lanes32);
     computation fill("fill", {i, j}, expr(1));
     if (!fill.vectorize(j, target)) {
         ERROR("Expected a full vector before interchange", true);
     }
-    // The depth-1 tag would now write past row 3 or drop half of 16 rows.
+    // A depth-only tag would select i even when i and j have equal extents.
     fill.interchange(i, j);
+    if (restore) fill.interchange(j, i);
     buffer out("out", {height, lanes32}, p_int32, a_output);
     fill.store_in(&out);
     tiramisu::codegen({&out}, name + ".o", target);
@@ -210,6 +211,8 @@ int main(int argc, char **argv) try {
     }
     if (name == "rvv_fallbacks") {
         check_fallbacks(target);
+    } else if (name == "rvv_stale_tag_8" || name == "rvv_restored_tag") {
+        stale_vector_tag(name, target, lanes32, name == "rvv_restored_tag");
     } else if (name == "rvv_stale_tag_3" || name == "rvv_stale_tag_16") {
         stale_vector_tag(name, target, name == "rvv_stale_tag_3" ? 3 : 16);
     } else if (name == "rvv_add_i32") {

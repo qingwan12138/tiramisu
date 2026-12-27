@@ -1435,9 +1435,9 @@ int function::get_vector_length(const std::string &comp, int lev) const
 
     for (const auto &pd : this->vector_dimensions)
     {
-        if ((std::get<0>(pd) == comp) && (std::get<1>(pd) == lev))
+        if (pd.name == comp && pd.level == lev)
         {
-            vector_length = std::get<2>(pd);
+            vector_length = pd.length;
             found = true;
         }
     }
@@ -1501,10 +1501,10 @@ bool function::should_vectorize(const std::string &comp, int lev) const
 
     for (const auto &pd : this->vector_dimensions)
     {
-        DEBUG(10, tiramisu::str_dump("Comparing " + comp + " to " + std::get<0>(pd)));
-        DEBUG(10, tiramisu::str_dump(std::get<0>(pd) + " is marked for vectorization at level " + std::to_string(std::get<1>(pd))));
+        DEBUG(10, tiramisu::str_dump("Comparing " + comp + " to " + pd.name));
+        DEBUG(10, tiramisu::str_dump(pd.name + " is marked for vectorization at level " + std::to_string(pd.level)));
 
-        if ((std::get<0>(pd) == comp) && (std::get<1>(pd) == lev))
+        if (pd.name == comp && pd.level == lev)
             found = true;
     }
 
@@ -2301,7 +2301,7 @@ void tiramisu::function::dump_schedule() const
         std::cout << "Vector dimensions: ";
         for (const auto &vec_dim : vector_dimensions)
         {
-            std::cout << std::get<0>(vec_dim) << "(" << std::get<1>(vec_dim) << ") ";
+            std::cout << vec_dim.name << "(" << vec_dim.level << ") ";
         }
 
         std::cout << std::endl << std::endl << std::endl;
@@ -2344,7 +2344,7 @@ void tiramisu::function::add_vector_dimension(std::string stmt_name, int vec_dim
     assert(vec_dim >= 0);
     assert(!stmt_name.empty());
 
-    this->vector_dimensions.push_back(std::make_tuple(stmt_name, vec_dim, vector_length));
+    this->vector_dimensions.push_back({stmt_name, vec_dim, vector_length, {}});
 }
 
 void tiramisu::function::add_distributed_dimension(std::string stmt_name, int dim)

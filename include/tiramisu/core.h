@@ -12,6 +12,7 @@
 #include <isl/constraint.h>
 
 #include <map>
+#include <memory>
 #include <string.h>
 #include <stdint.h>
 #include <unordered_map>
@@ -342,13 +343,16 @@ private:
     /**
       * A vector representing the vectorized dimensions around
       * the computations of the function.
-      * A vector dimension is identified using the tuple
-      * <computation_name, level, length>, for example the tuple
-      * <S0, 0, 4> indicates that the loop with level 0
-      * (i.e. the outermost loop) around the computation S0
-      * should be vectorized with a vector length 4.
+      * Target-width RVV tags also capture the dynamic schedule prefix.
+      * A later interchange can preserve both the depth and the extent.
       */
-    std::vector<std::tuple<std::string, int, int>> vector_dimensions;
+    struct vector_dimension {
+        std::string name;
+        int level;
+        int length;
+        std::shared_ptr<isl_map> coordinates;
+    };
+    std::vector<vector_dimension> vector_dimensions;
 
     /**
       * A vector representing the distributed dimensions around
@@ -1984,6 +1988,8 @@ class computation
     friend void auto_scheduler::unroll_innermost_levels(std::vector<tiramisu::computation*> const& comps_list, int unroll_fact);
 
 private:
+
+    std::shared_ptr<isl_map> vector_coordinates(int level) const;
 
     /**
       * Access function.  A map indicating how each computation should be stored

@@ -99,7 +99,9 @@ accepts only RVV, NoRuntime, LargeBuffers, StrictFloat, Debug, NoAsserts and
 NoBoundsQuery as optional feature flags. Bounds and ABI obligations remain
 with the caller. Do not opt out of checks to get a failing application to
 run. A known mismatch between loop extent and vector tag width is an
-error. Equal widths do not establish axis identity. An unproven vector extent or
+error. RVV target-width tags compare the dynamic schedule prefix at
+lowering, including for equal-width axis swaps. Integer-width tags retain
+their legacy depth-based semantics. An unproven vector extent or
 mismatched unroll factor preserves the actual extent and skips the requested
 transformation. Apply interchanges and tiles before final tagging.
 

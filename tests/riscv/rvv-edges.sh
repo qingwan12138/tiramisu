@@ -10,19 +10,26 @@ mkdir -p "$edges"
 cd "$edges"
 
 "$generator" rvv_fallbacks
-# A stale depth tag must fail cleanly for both overrun and truncation.
-for n in 3 16; do
+# Reject overrun, truncation and equal-width swaps. Restoring the original
+# schedule is valid even after two interchanges.
+for n in 3 8 16; do
     name="rvv_stale_tag_$n"
+    diagnostic="Vector width 8 does not match loop extent"
+    if (( n == 8 )); then diagnostic="Vector axis changed for fill at level 1"; fi
     rm -f "$name.o" "$name.o.h"
     rc=0
     "$generator" "$name" > "$name.log" 2>&1 || rc=$?
     if [[ $rc != 1 || -e $name.o || -e $name.o.h ]] ||
-       ! grep -Fq "Vector width 8 does not match loop extent" "$name.log"; then
+       ! grep -Fq "$diagnostic" "$name.log"; then
         echo "Expected a stale vector tag diagnostic for $name, got exit $rc" >&2
         cat "$name.log" >&2
         exit 1
     fi
 done
+rm -f rvv_restored_tag.o rvv_restored_tag.o.h
+"$generator" rvv_restored_tag
+test -s rvv_restored_tag.o
+test -s rvv_restored_tag.o.h
 
 objects=()
 for n in 1 7 8 9 16 17; do
