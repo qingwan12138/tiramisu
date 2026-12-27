@@ -47,8 +47,12 @@ for arch in "${archs[@]}"; do
         -pthread -ldl -lm -o "wide_$arch"
     case "$arch" in
         host) ./wide_host ;;
-        rv64) "$qemu" -cpu rv64,v=false ./wide_rv64 ;;
+        # QEMU 6.2 has no stable "v" property. Check HWCAP in the caller.
+        rv64) "$qemu" -cpu rv64 ./wide_rv64 --expect-no-v ;;
         x100)
+            rc=0
+            "$qemu" -cpu rv64,v=true,vext_spec=v1.0,vlen=256,elen=64 ./wide_rv64 --expect-no-v || rc=$?
+            [[ $rc == 77 ]]
             for bits in 256 512; do
                 "$qemu" -cpu "rv64,v=true,vext_spec=v1.0,vlen=$bits,elen=64" ./wide_x100
             done

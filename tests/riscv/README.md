@@ -45,6 +45,36 @@ The `gemm_swapped.o` test specifically requests `Target::NoRuntime`. It
 uses the runtime supplied by the other objects in this link. For a separate
 application, link a matching Halide runtime or omit the feature.
 
+## Extended scalar coverage
+
+After `bash tests/riscv/build-kit.sh scalar` in the same checkout, run
+`JOBS=2 bash tests/riscv/coverage/scalar.sh` once. The scalar job uses
+the installed LLVM 13 profile with unmodified Halide for both the
+[149 portable CPU cases](coverage/legacy/) and the [104 operator cases](coverage/matrix/).
+Both suites run on x86-64 and in QEMU. On Ubuntu 22.04, QEMU 6.2 lacks
+the stable `v` CPU property. The scalar tests use `-cpu rv64` and check
+the absence of V in the large-buffer caller and zero usable VLEN in the
+matrix caller. The matrix link must have no X100 functions and must
+reject an X100 request with exit 77.
+
+Use the `portable-rv64gc` workflow artifact or the local
+`build/riscv/portable/portable-rv64gc.tar.xz`. Check the archive digest
+against the build log. Validate it on the host with
+`python3 -I -B tests/riscv/check-apps.py "$ARCHIVE" --commit "$SHA" --digest "$DIGEST" --modules matrix legacy`.
+In a fresh directory on an RV64GC Linux board run
+
+~~~bash
+tar -xJf "$ARCHIVE"
+sha256sum --strict --quiet -c SHA256SUMS
+test "$(head -n 1 build-info.txt)" = "Tiramisu $SHA"
+bash legacy/run.sh
+HL_NUM_THREADS=1 ./matrix/matrix rv64
+~~~
+
+Expect `149/149 failed=0` and `PASS matrix-v1 rv64 104/104`. The separate
+`bash matrix/run.sh` mode for X100 board validation requires VLEN 256.
+It still executes only the scalar table in this package.
+
 ## Select the target in a generator
 
 For a generator that already defines its inputs, computation and buffers,

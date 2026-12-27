@@ -10,6 +10,10 @@ CTest registration. `test_global.cpp` tests host compiler internals only,
 `halideTest.cpp` directly calls Halide. Neither supplies a numbered CPU application
 and wrapper. Review new test registrations explicitly and version the inventory.
 
+The [LLVM 13 scalar workflow](../../README.md#extended-scalar-coverage)
+uses the same frozen sources and oracles without the X100 patch. It
+builds a separate set of host and RV64GC programs.
+
 Run `python3 -I -B tests/riscv/coverage/legacy/run.py --check` for the manifest
 and source adaptation check. After a clean X100 build run
 `bash tests/riscv/extensions.sh legacy`. A host pass compiles the original

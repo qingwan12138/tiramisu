@@ -1,6 +1,6 @@
 """Run every registered CPU generator on its original host and as RV64 AOT.
 
-Use under tests/riscv/build-kit.sh's X100 installation. The work directory must
+Use the build-kit.sh X100 installation, or --scalar for LLVM 13. The work directory must
 not exist. Do not import host compiler support into a cross-linked wrapper.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +20,6 @@ from oracles import RECHECK, comparisons, host_test, strengthen
 
 ROOT = TESTS.parent
 HOST = ROOT / "build/host-install"
-DEP = ROOT / "build/rvv-x100/prefix"
 CALL = re.compile(r"^([ \t]*)(\w+\s*\([^;]*?\.raw_buffer\(\)[^;]*\));", flags=re.M)
 AOT = re.compile(r'(\b(gen_halide_obj|codegen)\s*\([^;]*?"[^";]*\.o")(\s*\)\s*;)')
 MAIN = re.compile(r"^int\s+main\s*\(int,\s*char\s*\*\*\)\s*\{", flags=re.M)
@@ -205,19 +204,22 @@ def invoke(cwd, log, argv, timeout=180, expected=0):
     return log.read_text(errors="replace")
 
 
-def build(work, rows, x100=False):
+def build(work, rows, x100=False, scalar_only=False):
+    if scalar_only and x100:
+        raise ValueError("the scalar installation cannot generate X100 objects")
+    deps = ROOT / "build" / ("riscv" if scalar_only else "rvv-x100") / "prefix"
     os.environ.update(HL_NUM_THREADS="1", LC_ALL="C",
-                      LD_LIBRARY_PATH=f"{HOST}/lib:{DEP}/lib")
+                      LD_LIBRARY_PATH=f"{HOST}/lib:{deps}/lib")
     work.mkdir(parents=True)
     board = work / "board"
     board.mkdir()
     shutil.copy2(HERE / "cpu-v1.csv", work)
-    hcc = ["g++", "-std=c++17", "-O0", f"-I{HOST}/include", f"-I{DEP}/include",
+    hcc = ["g++", "-std=c++17", "-O0", f"-I{HOST}/include", f"-I{deps}/include",
            f"-I{TESTS}", "-pthread"]
-    libs = [f"-L{HOST}/lib", f"-L{DEP}/lib", f"-Wl,-rpath-link,{DEP}/lib",
+    libs = [f"-L{HOST}/lib", f"-L{deps}/lib", f"-Wl,-rpath-link,{deps}/lib",
             "-ltiramisu", "-lHalide", "-lisl", "-ldl", "-lm"]
     rcc = ["riscv64-linux-gnu-g++", "-std=c++17", "-O2", "-march=rv64gc", "-mabi=lp64d",
-           "-I" + str(HERE), f"-I{TESTS}", f"-I{DEP}/include", "-static", "-pthread"]
+           "-I" + str(HERE), f"-I{TESTS}", f"-I{deps}/include", "-static", "-pthread"]
     runtime = work / "runtime.o"
     if x100:
         # CTest may regenerate the source object. Use one verified snapshot
@@ -275,7 +277,7 @@ def build(work, rows, x100=False):
                 for kind, obj in [("kernel", output), ("program", exe)]:
                     check_elf(invoke(place, place / f"{kind}.elf",
                                      ["riscv64-linux-gnu-readelf", "-hA", obj]), x100)
-                run = ["qemu-riscv64", "-cpu", "rv64,v=false", exe]
+                run = ["qemu-riscv64", "-cpu", "rv64" if scalar_only else "rv64,v=false", exe]
             phase = "execute"
             if x100:
                 coverage[key] = check_x100(place, row, output, exe)
@@ -291,7 +293,7 @@ def build(work, rows, x100=False):
                 source, faults = host_test(key, adapt(row)[1])
                 stronger.write_text(source)
                 invoke(place, place / "checked-link.log",
-                       ["g++", "-std=c++17", "-O2", f"-I{HERE}", f"-I{TESTS}", f"-I{DEP}/include",
+                       ["g++", "-std=c++17", "-O2", f"-I{HERE}", f"-I{TESTS}", f"-I{deps}/include",
                         stronger, output, "-pthread", "-ldl", "-lm", "-o", "checked"])
                 check_output(row, "checked", invoke(place, place / "checked.log", ["./checked"]))
                 for name in faults:
@@ -364,5 +366,7 @@ if __name__ == "__main__":
         sys.exit(build(Path(sys.argv[1]), rows))
     elif len(sys.argv) == 3 and sys.argv[1] == "--x100" and Path(sys.argv[2]).is_absolute():
         sys.exit(build(Path(sys.argv[2]), rows, x100=True))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--scalar" and Path(sys.argv[2]).is_absolute():
+        sys.exit(build(Path(sys.argv[2]), rows, scalar_only=True))
     else:
-        sys.exit("usage: run.py --check | [--x100] NEW_ABSOLUTE_OUTPUT")
+        sys.exit("usage: run.py --check | [--x100 | --scalar] NEW_ABSOLUTE_OUTPUT")

@@ -125,6 +125,25 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Verify the frozen host and scalar suites without an RVV backend
+        if: matrix.profile == 'scalar'
+        shell: bash
+        run: bash tests/riscv/coverage/scalar.sh
+      - name: Save the scalar application kit and coverage records
+        if: always() && matrix.profile == 'scalar'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: portable-rv64gc
+          path: |
+            build/riscv/portable/portable-rv64gc.tar.xz
+            build/riscv/portable/portable-rv64gc.tar.xz.sha256
+            build/riscv/portable/*.log
+            build/riscv/portable/legacy/*.csv
+            build/riscv/portable/matrix/*.csv
+            build/riscv/portable/matrix/build-info.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
       - name: Build and validate installed CPU applications
         if: matrix.profile == 'x100'
         shell: bash

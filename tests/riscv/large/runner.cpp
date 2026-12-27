@@ -3,9 +3,11 @@
 #include <tiramisu/riscv_runtime.h>
 #include <sys/mman.h>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <cstdio>
 #if defined(__riscv)
+#include <sys/auxv.h>
 #include "large_copy_rv64.o.h"
 #include "large_folded_rv64.o.h"
 #include "large_symbolic_rv64.o.h"
@@ -95,8 +97,19 @@ bool affine(halide_buffer_t src, halide_buffer_t dst, access_fn fn,
     return true;
 }
 
-int main() {
+int main(int argc, char **argv) {
     static_assert(sizeof(void *) == 8, "Requires a 64-bit address space");
+    if (argc != 1) {
+        if (argc != 2 || std::strcmp(argv[1], "--expect-no-v")) return 2;
+#if defined(__riscv) && !defined(TEST_RVV)
+        // Check the ISA exposed by QEMU, even if the thread cannot use V.
+        const unsigned long hwcap = ::getauxval(AT_HWCAP);
+        if (!(hwcap & (1ul << ('I' - 'A')))) return 1;
+        if (hwcap & (1ul << ('V' - 'A'))) return 77;
+#else
+        return 2;
+#endif
+    }
 #if defined(__riscv)
 #if defined(TEST_RVV)
     if (tiramisu::runtime::rvv_bits() < 256) return 77;

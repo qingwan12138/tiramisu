@@ -123,5 +123,9 @@ else
         qemu-riscv64 -cpu rv64 ./relinked
     )
     check_sources
+    sha256sum build/tests/riscv/rv64/build-info.txt build/host-install/lib/libtiramisu.so \
+        build/host-install/lib/cmake/Tiramisu/TiramisuSHA256SUMS \
+        build/riscv/prefix/{include/Halide.h,include/HalideBuffer.h,include/HalideRuntime.h,lib/libHalide.so,lib/libisl.so} \
+        > build/riscv/coverage-inputs.sha256
     echo "Verified RV64 package: $root/build/$work/rv64gc-lp64d.tar.gz"
 fi

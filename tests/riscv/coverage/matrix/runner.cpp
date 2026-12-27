@@ -456,11 +456,18 @@ int main(int argc, char **argv) {
     const unsigned bits = tiramisu::runtime::rvv_bits();
     std::printf("matrix-v1 VLEN=%u\n", bits);
     if (mode == "rv64") return matrix::suite("rv64", rv64_table, selected);
+#ifdef MATRIX_SCALAR_ONLY
+    // No vector table in this link, including on vector-capable hardware.
+    if (mode != "board" || bits != 256) return 77;
+    std::puts("matrix-v1 profile=scalar");
+    return matrix::suite("rv64", rv64_table, selected);
+#else
     if (bits < 256 || (mode == "board" && bits != 256)) return 77;
     const int scalar = mode == "board" ? matrix::suite("rv64", rv64_table, selected) : 0;
     if (mode == "board" && tiramisu::runtime::rvv_bits() != 256) return 77;
     const int vector = matrix::suite("x100", x100_table, selected);
     return scalar || vector;
+#endif
 #else
     if (mode == "cpu" && argc == 2) return host_capabilities();
     if (!watch_host()) return 1;

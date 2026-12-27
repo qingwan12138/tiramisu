@@ -41,7 +41,13 @@ test -z "$(git status --porcelain)"
 unset HL_LLVM_ARGS HL_TARGET RISCV_CACHED_PREFIX
 # In the scalar checkout only
 JOBS=2 bash tests/riscv/build-kit.sh scalar
+JOBS=2 bash tests/riscv/coverage/scalar.sh
 ~~~
+
+The second command tests all 149 portable CPU cases and all 104 matrix
+cases independently on the host and RV64GC. It uses the installed,
+unpatched toolchain and creates `build/riscv/portable/portable-rv64gc.tar.xz`.
+See the [scalar kit instructions](README.md#extended-scalar-coverage).
 
 In the separate X100 checkout at the same SHA run
 

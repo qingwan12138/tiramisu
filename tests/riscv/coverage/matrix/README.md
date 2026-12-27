@@ -10,6 +10,14 @@ the [target rejection tests](../../rvv.sh) have separate counts.
 
 ## Reproduce
 
+For the independent LLVM 13 host and scalar build, follow
+[extended scalar coverage](../../README.md#extended-scalar-coverage).
+Its summary has only the two baseline rows. It skips the supplementary
+native diagnostic and never builds an X100 table. The X100 board log
+from that package's `bash matrix/run.sh` can be verified with
+`python3 -I tests/riscv/coverage/matrix/matrix.py --scalar-board-log matrix.log "$COMMIT"`.
+The full-profile verifier still requires both tables.
+
 Start from a clean Linux checkout after
 [`bash tests/riscv/build-kit.sh x100`](../../X100.md). From the repository root,
 choose a new absolute directory and run
