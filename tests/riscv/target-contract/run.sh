@@ -40,6 +40,7 @@ reject() {
 
 check_object() {
     local test=$1 header isa=${1#typed_}
+    isa=${isa#mapping_}
     [[ -s $test.o && -s $test.o.h ]]
     header=$(readelf -h "$test.o")
     grep -Eq 'Class: +ELF64' <<< "$header"
@@ -87,6 +88,25 @@ for test in "${valid[@]}"; do
     check_object "$test"
     ./generator typed "$test"
     check_object "typed_$test"
+    if [[ $test != flags ]]; then
+        ./generator mapping "$test"
+        check_object "mapping_$test"
+        for action in rank multiple; do
+            if [[ $action == rank ]]; then
+                expected="Access domain does not match the scheduled coordinates"
+            else
+                expected="Expected a single-valued storage access"
+            fi
+            rc=0
+            log=$(./generator "$action" "$test" 2>&1) || rc=$?
+            file=${action}_$test.o
+            if [[ $rc != 1 || $log != *"$expected"* || -e $file || -e $file.h ]]; then
+                echo "Unexpected $action result for $test ($rc) $log" >&2
+                exit 1
+            fi
+            echo "Rejected $action storage mapping for $test before output"
+        done
+    fi
 done
 reject unknown "AOT requires a known OS"
 reject bits "AOT requires a known OS"

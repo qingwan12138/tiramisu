@@ -162,6 +162,20 @@ Permission failures, disabled V, missing V and VLEN below 256 choose
 scalar. The generic vector path can run on wider devices. Hardware X100
 reports require a verified device-tree token and exactly 256 bits.
 
+### Manual storage maps
+
+Leave automatic data mapping enabled when accesses use iteration
+coordinates. If you call `global::set_auto_data_mapping(false)`, specify
+accesses in the coordinates of the schedule after removing its leading
+redundancy dimension. For example, the schedule
+`{writer[i]->writer[0,0,i,0]}` takes a manual access such as
+`{writer[a,i,b]->dst[i]}`. The map must use the scheduled tuple and
+select a single address for each executed point. The installed
+`target-contract` test checks valid maps, rejects a one-coordinate
+manual input and rejects multiple output addresses before emitting AOT
+files. Callers still need to ensure the access covers each executed point
+and stays within the supplied buffer.
+
 ## Policies and coverage
 
 | Facility | Contract and independent checks |

@@ -3,6 +3,27 @@
 
 using namespace tiramisu;
 
+static int manual_mapping(const std::string &action, const std::string &test,
+                          const Halide::Target &target) {
+    tiramisu::init("mapping");
+    global::set_auto_data_mapping(false);
+    var i("i", 0, 16);
+    computation writer("writer", {i}, expr((int32_t)7));
+    buffer dst("dst", {16}, p_int32, a_output);
+    writer.set_low_level_schedule("{writer[i]->writer[0,0,i,0]}");
+    // Manual storage uses the three coordinates left after trimming the
+    // redundancy dimension. An iteration-space map is no longer sufficient.
+    if (action == "rank")
+        writer.set_access("{writer[i]->dst[i]}");
+    else if (action == "multiple")
+        writer.set_access("{writer[a,i,b]->dst[j]: j=i or j=15-i}");
+    else
+        writer.set_access("{writer[a,i,b]->dst[i]}");
+    auto *f = global::get_implicit_function();
+    f->codegen({&dst}, action + "_" + test + ".o", target);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     const std::string action = argv[1], test = argv[2];
@@ -32,6 +53,8 @@ int main(int argc, char **argv) {
 
     if (action == "supports")
         return supports_riscv_cpu_target(target) ? 0 : 3;
+    if (action == "mapping" || action == "rank" || action == "multiple")
+        return manual_mapping(action, test, target);
 
     tiramisu::init("contract");
     var i("i", 0, 16);

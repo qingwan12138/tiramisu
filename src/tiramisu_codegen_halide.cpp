@@ -164,6 +164,8 @@ isl_ast_expr *create_isl_ast_index_expression(isl_ast_build *build,
     DEBUG_INDENT(4);
 
     isl_map *schedule = isl_map_from_union_map(isl_ast_build_get_schedule(build));
+    if (!schedule || !access)
+        ERROR("Cannot lower an access without a schedule and a storage map", true);
     DEBUG(3, tiramisu::str_dump("Schedule:", isl_map_to_str(schedule)));
 
     if (remove_level != -1) {
@@ -178,31 +180,57 @@ isl_ast_expr *create_isl_ast_index_expression(isl_ast_build *build,
         schedule = isl_map_read_from_str(isl_ast_build_get_ctx(build), sched_str.c_str());
     }
 
+    // Pullback composes AST coordinates -> scheduled statement -> storage.
+    // Manual maps must already use the trimmed schedule's domain. Reject a
+    // mismatched tuple or multi-valued store before passing it to ISL.
+    const char *statement = isl_map_get_tuple_name(schedule, isl_dim_in);
+    if (!statement) statement = "<anonymous>";
+    isl_space *scheduled = isl_map_get_space(schedule);
+    isl_space *storage = isl_map_get_space(access);
+    const auto matches = isl_space_tuple_is_equal(scheduled, isl_dim_in, storage, isl_dim_in);
+    isl_space_free(scheduled);
+    isl_space_free(storage);
+    if (matches != isl_bool_true)
+        ERROR("Access domain does not match the scheduled coordinates of " << statement
+              << " (expected " << isl_map_dim(schedule, isl_dim_in) << " dimensions, got "
+              << isl_map_dim(access, isl_dim_in) << ")", true);
+    if (isl_map_is_single_valued(access) != isl_bool_true)
+        ERROR("Expected a single-valued storage access for " << statement, true);
+
     isl_map *map = isl_map_reverse(isl_map_copy(schedule));
     DEBUG(3, tiramisu::str_dump("Schedule reversed:", isl_map_to_str(map)));
 
     isl_pw_multi_aff *iterator_map = isl_pw_multi_aff_from_map(map);
+    if (!iterator_map)
+        ERROR("Cannot recover scheduled coordinates for " << statement, true);
     DEBUG_NO_NEWLINE(3, tiramisu::str_dump("iterator_map (the iterator map of an AST leaf after scheduling): "));
     DEBUG_NO_NEWLINE(3, isl_pw_multi_aff_dump(iterator_map));
     DEBUG(3, tiramisu::str_dump("Access:", isl_map_to_str(access)));
     isl_pw_multi_aff *index_aff = isl_pw_multi_aff_from_map(isl_map_copy(access));
-    assert(index_aff != nullptr && "Affine expression extraction failed!");
+    if (!index_aff)
+        ERROR("Cannot extract an affine storage access for " << statement, true);
     DEBUG_NO_NEWLINE(3, tiramisu::str_dump("index_aff = isl_pw_multi_aff_from_map(access): "));
     DEBUG_NO_NEWLINE(3, isl_pw_multi_aff_dump(index_aff));
-    isl_space *model2 = isl_pw_multi_aff_get_space(isl_pw_multi_aff_copy(iterator_map));
+    isl_space *model2 = isl_pw_multi_aff_get_space(iterator_map);
     index_aff = isl_pw_multi_aff_align_params(index_aff, model2);
-    isl_space *model = isl_pw_multi_aff_get_space(isl_pw_multi_aff_copy(index_aff));
+    isl_space *model = isl_pw_multi_aff_get_space(index_aff);
     iterator_map = isl_pw_multi_aff_align_params(iterator_map, model);
+    if (!index_aff || !iterator_map)
+        ERROR("Cannot align storage parameters for " << statement, true);
     DEBUG_NO_NEWLINE(3, tiramisu::str_dump("space(index_aff): "));
     DEBUG_NO_NEWLINE(3, isl_space_dump(isl_pw_multi_aff_get_space(index_aff)));
     DEBUG_NO_NEWLINE(3, tiramisu::str_dump("space(iterator_map): "));
     DEBUG_NO_NEWLINE(3, isl_space_dump(isl_pw_multi_aff_get_space(iterator_map)));
     iterator_map = isl_pw_multi_aff_pullback_pw_multi_aff(index_aff, iterator_map);
+    if (!iterator_map)
+        ERROR("Cannot compose the storage access for " << statement, true);
     DEBUG_NO_NEWLINE(3, tiramisu::str_dump("isl_pw_multi_aff_pullback_pw_multi_aff(index_aff,iterator_map):"));
     DEBUG_NO_NEWLINE(3, isl_pw_multi_aff_dump(iterator_map));
     isl_ast_expr *index_expr = isl_ast_build_access_from_pw_multi_aff(
             build,
             iterator_map);
+    if (!index_expr)
+        ERROR("Cannot lower the storage access for " << statement, true);
     DEBUG(3, tiramisu::str_dump("isl_ast_build_access_from_pw_multi_aff(build, iterator_map):",
                                 (const char *)isl_ast_expr_to_C_str(index_expr)));
 
