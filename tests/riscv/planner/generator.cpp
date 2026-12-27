@@ -76,7 +76,10 @@ int main(int argc, char **argv) try {
     else if (mode == "input-drop") a.drop_rank_iter(r);
     else if (mode == "manual") global::set_auto_data_mapping(false);
     else if (mode == "edge") seed.after(a, computation::root);
-    else if (mode == "cycle") seed.after(seed, computation::root);
+    else if (mode == "cycle") {
+        seed.after(seed, computation::root);
+        return 2;
+    }
 
     auto *before = isl_map_copy(seed.get_schedule());
     auto original = [&] {
@@ -93,7 +96,7 @@ int main(int argc, char **argv) try {
     else if (mode == "input-let" || mode == "input-library" || mode == "input-drop")
         unchanged(analyze(options), "special-load");
     else if (mode == "manual") unchanged(analyze(options), "manual-data-mapping");
-    else if (mode == "edge" || mode == "cycle") unchanged(analyze(options), "nontrivial-ordering");
+    else if (mode == "edge") unchanged(analyze(options), "nontrivial-ordering");
     else if (mode == "constant") {
         // Declared after the iteration domains, so the ISL seed stays static.
         constant fixed("tiramisuStep", expr(step_origin));

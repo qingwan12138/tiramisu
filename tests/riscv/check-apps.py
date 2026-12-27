@@ -24,6 +24,12 @@ REQUIRED = {
     "large": {"wide_rv64", "wide_x100"},
     "ordered-output": {"check_ordered_output"},
 }
+LARGE_CASES = ("copy", "folded", "symbolic", "past", "quotient", "muldiv", "remainder", "negativeq",
+               "square", "shifted", "paired", "parpair", "endpoint", "params", "atroot", "atrow", "atuse",
+               "atbefore", "manual", "atprior", "atpoint", "early", "late", "tailvec", "modulo",
+               "duppred", "dupshift", "dupmul", "duofixed", "duodynamic", "end32", "bound32",
+               "bufpos", "bufneg", "bufoffset", "rectangle", "clipped", "limits",
+               "sequence", "conditional", "mixed", "unrolled", "parallel", "narrow", "fixedvec", "fixedunroll")
 EVIDENCE = {
     "matrix": ("cases.csv", "summary.csv", "results.csv", "objects.csv"),
     "planner": ("verified/checked_reduction.o", "verified/checked_reduction.elf",
@@ -38,11 +44,12 @@ EVIDENCE = {
     "legacy-x100": ("cpu-v1.csv", "results.csv", "instructions.csv", "runtime.elf",
                     "runtime.o", "runtime.txt", "x100/68/reached.trace", "x100/72/reached.trace",
                     "x100/89/reached.trace", "x100/143/reached.trace"),
-    "large": ("rv64.elf", "x100.elf", "rv64.ir", "x100.ir", "rv64.asm", "x100.asm",
-              "symbolic-rv64.ir", "symbolic-x100.ir", "folded-rv64.ir", "folded-x100.ir",
-              "past-rv64.ir", "past-x100.ir", "quotient-rv64.ir", "quotient-x100.ir",
-              "muldiv-rv64.ir", "muldiv-x100.ir", "remainder-rv64.ir", "remainder-x100.ir",
-              "negativeq-rv64.ir", "negativeq-x100.ir",
+    "large": ("rv64.elf", "x100.elf", "rv64.asm", "x100.asm",
+              *(f"large_{case}_{arch}.o" for case in LARGE_CASES for arch in ("rv64", "x100")),
+              *(f"{case}-{arch}.ir" for case in LARGE_CASES if case != "copy" for arch in ("rv64", "x100")),
+              "rv64.ir", "x100.ir",
+              "badlevel.log", "badroot.log", "noread.log", "badtup.log", "twoedges.log",
+              "badrank.log", "cycle.log", "baddepth.log", "badstore.log", "badchain.log",
               "extent.log", "stride.log", "output-stride.log", "small-limit.log", "bytes.log",
               "shift-stride.log", "negative.log", "floating.log", "folded-limit.log", "folded-extent.log"),
     "ordered-output": ("verified/cases.txt", "verified/host.log", "verified/rv64-0.log",
@@ -296,6 +303,22 @@ def self_test():
                           {**evidence, "planner.log": bad})
     test.assertRaises(ValueError, check_metadata, "b" * 40, ["planner"], True, evidence, evidence)
     test.assertRaises(ValueError, check_metadata, sha, ["planner", "planner"], True, evidence, evidence)
+    large = {"large.log": b"Application large exit 0\n"}
+    large.update({"large/" + k: "e" * 64 for k in EVIDENCE["large"]})
+    check_evidence(["large"], large, large)
+    for path in ("large/large_parpair_x100.o", "large/shifted-rv64.ir",
+                 "large/large_params_rv64.o", "large/endpoint-x100.ir",
+                 "large/large_atuse_x100.o", "large/atroot-rv64.ir", "large/noread.log",
+                 "large/large_atbefore_rv64.o", "large/manual-x100.ir", "large/twoedges.log",
+                 "large/large_tailvec_x100.o", "large/modulo-rv64.ir", "large/badstore.log",
+                 "large/large_duodynamic_rv64.o", "large/bufoffset-x100.ir", "large/badchain.log",
+                 "large/large_rectangle_x100.o", "large/clipped-rv64.ir",
+                 "large/large_limits_rv64.o", "large/limits-x100.ir",
+                 "large/large_conditional_x100.o", "large/mixed-rv64.ir"):
+        missing = {k: v for k, v in large.items() if k != path}
+        test.assertRaises(ValueError, check_evidence, ["large"], missing, missing)
+        empty = {**large, path: sha256(b"").hexdigest()}
+        test.assertRaises(ValueError, check_evidence, ["large"], empty, empty)
     dispatch = {"dispatch.log": b"Application dispatch exit 0\n"}
     dispatch.update({"dispatch/" + k: "e" * 64 for k in EVIDENCE["dispatch"]})
     test.assertRaises(ValueError, check_evidence, ["dispatch"], dispatch, dispatch)

@@ -30,6 +30,17 @@ cxx=${CXX:-g++}
 for mode in predicate multiple tagged overlap reordered seed-let seed-library seed-drop \
             input-let input-library input-drop manual edge cycle constant occupied check emit; do
     echo "Installed register planner: $mode"
+    if [[ $mode == cycle ]]; then
+        # A self-edge is rejected by after() before the planner sees a graph.
+        rc=0
+        LD_LIBRARY_PATH="$host/lib:$deps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            ./generator cycle >cycle.log 2>&1 || rc=$?
+        [[ $rc == 1 ]] && grep -Fq 'Ordering seed after seed would create a scheduling cycle' cycle.log ||
+            { cat cycle.log >&2; exit 1; }
+        [[ ! -e checked_reduction.o && ! -e checked_reduction.o.h ]]
+        echo "PASS: rejected self-edge before analysis"
+        continue
+    fi
     LD_LIBRARY_PATH="$host/lib:$deps/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./generator "$mode"
 done
 test -s checked_reduction.o.h

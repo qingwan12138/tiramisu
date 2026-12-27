@@ -9,6 +9,7 @@ if [[ $# != 4 || ( $3 != scalar && $3 != x100 ) ]]; then
     exit 2
 fi
 src=$(cd "$(dirname "$0")" && pwd)
+source "$src/cases.sh"
 host=$(realpath "$1")
 deps=$(realpath "$2")
 mode=$3
@@ -26,14 +27,35 @@ qemu=${QEMU_RISCV64:-qemu-riscv64}
 cross=${RISCV_CXX:-riscv64-linux-gnu-g++}
 for arch in "${archs[@]}"; do
     echo "Testing dense large buffers for $arch"
-    for mode in copy folded symbolic past quotient muldiv remainder negativeq; do
+    objs=()
+    for mode in "${positive[@]}"; do
         if [[ $mode == copy ]]; then ir=ir; name=$arch; else ir=$mode-ir; name=$mode-$arch; fi
         ./generator "$arch" "$ir" >"$name.ir"
         if grep -Eq 'signed_integer_overflow|floor_f(32|64)' "$name.ir"; then cat "$name.ir"; exit 1; fi
+        case "$mode" in
+            fixedvec) grep -Eq 'vectorized \([^,]+, 0, 4\)' "$name.ir" ;;
+            fixedunroll) grep -Eq 'unrolled \([^,]+, 0, 4\)' "$name.ir" ;;
+            limits) grep -Eq 'vectorized \([^,]+, 0, 8\)' "$name.ir" ;;
+            rectangle|clipped)
+                grep -Eq 'unrolled \([^,]+, 0, 3\)' "$name.ir"
+                grep -Eq 'vectorized \([^,]+, 0, 8\)' "$name.ir" ;;
+        esac
         ./generator "$arch" "$mode"
+        objs+=("large_${mode}_$arch.o")
     done
+    # Use every generated C declaration directly and give the driver the
+    # same set of entry names for all targets.
+    {
+        for kind in "${positive[@]}"; do
+            printf '#include "large_%s_%s.o.h"\n' "$kind" "$arch"
+        done
+        echo 'namespace aot {'
+        for kind in "${positive[@]}"; do
+            printf 'constexpr auto %s = &::large_%s_%s;\n' "$kind" "$kind" "$arch"
+        done
+        echo '}'
+    } > "entries-$arch.h"
     opts=()
-    objs=(large_{copy,folded,symbolic,past,quotient,muldiv,remainder,negativeq}_"$arch".o)
     compiler=$cxx
     if [[ $arch != host ]]; then
         compiler=$cross
@@ -64,12 +86,20 @@ for arch in "${archs[@]}"; do
             ;;
     esac
 done
-for bad in extent folded-extent negative floating stride output-stride shift-stride bytes small-limit folded-limit; do
+for bad in "${negative[@]}"; do
     case "$bad" in
         extent|folded-extent|negative) diagnostic='extent exceeds' ;;
         floating) diagnostic='integer extent' ;;
         stride|output-stride|shift-stride) diagnostic='stride exceeds' ;;
         bytes|small-limit|folded-limit) diagnostic='byte count exceeds' ;;
+        badlevel|badroot) diagnostic='Invalid compute_at level' ;;
+        noread) diagnostic='compute_at requires a consumer that reads' ;;
+        badtup) diagnostic='Schedule tuple names must match' ;;
+        twoedges) diagnostic='already has a predecessor' ;;
+        badrank) diagnostic='Invalid schedule dimensions' ;;
+        cycle) diagnostic='would create a scheduling cycle' ;;
+        baddepth) diagnostic='compute_at cannot preserve' ;;
+        badstore|badchain) diagnostic='store_at cannot preserve' ;;
     esac
     mkdir "$bad"
     (

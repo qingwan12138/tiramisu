@@ -2786,12 +2786,25 @@ void function::gen_ordering_schedules()
         bool comps_remain = true;
         while(comps_remain)
         {
-            for (auto &edge: this->sched_graph[current_comp])
+            const auto &edges = this->sched_graph[current_comp];
+            const auto &updates = current_comp->get_updates();
+            auto enqueue = [&](computation *next, int level, bool update) {
+                auto &queue = level_queue[level];
+                if (queue.empty()) level_to_check.push(level);
+                if (update) queue.push_front(next);
+                else queue.push_back(next);
+            };
+            // Finish the producer's pending definitions (including a
+            // separated remainder) before consumers at the same depth.
+            // Iteration order of the hash table cannot decide whether
+            // the consumer sees the last partial group.
+            for (const auto &edge : edges)
+                if (std::find(updates.begin(), updates.end(), edge.first) == updates.end())
+                    enqueue(edge.first, edge.second, false);
+            for (auto it = updates.rbegin(); it != updates.rend(); ++it)
             {
-                if (level_queue[edge.second].size() == 0)
-                    level_to_check.push(edge.second);
-
-                level_queue[edge.second].push_back(edge.first);
+                auto edge = edges.find(*it);
+                if (edge != edges.end()) enqueue(edge->first, edge->second, true);
             }
 
             comps_remain = level_to_check.size() > 0;

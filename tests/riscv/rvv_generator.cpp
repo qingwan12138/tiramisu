@@ -1,5 +1,6 @@
 #include <tiramisu/tiramisu.h>
 #include <isl/map.h>
+#include <isl/set.h>
 #include <cstdint>
 
 #include "rvv_sizes.h"
@@ -75,6 +76,53 @@ void split_vector_tag(const std::string &name, const Halide::Target &target, int
     // The main update has two equally wide axes, even with a scalar tail.
     fill.get_update(0).interchange(0, 2);
     buffer out("out", {lanes32, width}, p_int32, a_output);
+    fill.store_in(&out);
+    tiramisu::codegen({&out}, name + ".o", target);
+}
+
+void stale_outer_unroll(const std::string &name, const Halide::Target &target) {
+    // A 3-row loop leaves a tail and no new level. An interchange on either
+    // side of that restriction still invalidates the two-lane k tag.
+    const bool split = name == "rvv_outer_split";
+    const int height = split ? 4 : 3;
+    var i("i", 0, height), j("j", 0, 2), k("k", 0, 2);
+    computation fill("outerfill", {i, j, k}, i * 4 + j * 2 + k);
+    fill.tag_vector_level(k, 2);
+    if (name == "rvv_stale_outer") fill.interchange(1, 2);
+    const int depth = isl_map_dim(fill.get_schedule(), isl_dim_out);
+    fill.unroll(i, 2);
+    // With four rows, a real split puts j at level 2 instead of k.
+    if (isl_map_dim(fill.get_schedule(), isl_dim_out) != depth + (split ? 2 : 0))
+        ERROR("Unexpected schedule depth after outer unroll", true);
+    if (name == "rvv_outer_stale") fill.interchange(1, 2);
+    buffer out("out", {height, 2, 2}, p_int32, a_output);
+    fill.store_in(&out);
+    tiramisu::codegen({&out}, name + ".o", target);
+}
+
+void tiled_outer_unroll(const std::string &name, const Halide::Target &target) {
+    var i("i", 0, 11), j("j", 0, 11), i0("i0"), j0("j0"), i1("i1"), j1("j1");
+    computation fill("tiledfill", {i, j}, i * 11 + j);
+    fill.tile(i, j, 2, 2, i0, j0, i1, j1);
+    fill.vectorize(j1, 2);
+    fill.unroll(i1, 2);
+    // The full block retains the original j1 axis. Its two disjoint tails
+    // cover the final column (including the corner) and the rest of row 10.
+    auto has_domain = [](computation &stage, const char *expected) {
+        auto *actual = isl_map_domain(isl_map_copy(stage.get_schedule()));
+        actual = isl_set_intersect(actual, isl_set_copy(stage.get_iteration_domain()));
+        auto *wanted = isl_set_read_from_str(isl_set_get_ctx(actual), expected);
+        const bool same = isl_set_is_equal(actual, wanted) == isl_bool_true;
+        isl_set_free(wanted);
+        isl_set_free(actual);
+        return same;
+    };
+    if (global::get_implicit_function()->get_computation_by_name("tiledfill").size() != 3 ||
+        !has_domain(fill.get_update(0), "{ tiledfill[i,j] : 0 <= i,j < 10 }") ||
+        !has_domain(fill.get_update(1), "{ tiledfill[i,j] : 0 <= i < 11 and j = 10 }") ||
+        !has_domain(fill.get_update(2), "{ tiledfill[i,j] : i = 10 and 0 <= j < 10 }"))
+        ERROR("Unexpected partition after vectorization and outer unroll", true);
+    buffer out("out", {11, 11}, p_int32, a_output);
     fill.store_in(&out);
     tiramisu::codegen({&out}, name + ".o", target);
 }
@@ -255,6 +303,10 @@ int main(int argc, char **argv) try {
         check_fallbacks(target);
     } else if (name == "rvv_split_16" || name == "rvv_split_17") {
         split_vector_tag(name, target, name == "rvv_split_16" ? 16 : 17);
+    } else if (name == "rvv_stale_outer" || name == "rvv_outer_stale" || name == "rvv_outer_split") {
+        stale_outer_unroll(name, target);
+    } else if (name == "rvv_outer_11") {
+        tiled_outer_unroll(name, target);
     } else if (name == "rvv_context_ok" || name == "rvv_context_stale") {
         contextual_vector_tag(name, target);
     } else if (name == "rvv_fused_first" || name == "rvv_fused_second" || name == "rvv_fused_ok") {

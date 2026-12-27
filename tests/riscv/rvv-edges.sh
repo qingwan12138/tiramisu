@@ -30,6 +30,17 @@ expect_stale_tag rvv_stale_tag_8 "Vector axis changed for fill at level 1"
 expect_stale_tag rvv_context_stale "Vector axis changed for ctxfill at level 1"
 expect_stale_tag rvv_split_16 "Vector axis changed for splitfill at level 2"
 expect_stale_tag rvv_split_17 "Vector axis changed for _splitfill_update_0 at level 2"
+for name in rvv_stale_outer rvv_outer_stale rvv_outer_split; do
+    expect_stale_tag "$name" "Vector axis changed for outerfill at level 2"
+done
+# Compile-only check of both tail domains and the surviving two-lane axis.
+rm -f rvv_outer_11.o rvv_outer_11.o.h
+"$generator" rvv_outer_11 > rvv_outer_11.log 2>&1 || {
+    cat rvv_outer_11.log >&2
+    exit 1
+}
+test -s rvv_outer_11.o
+test -s rvv_outer_11.o.h
 for stage in first second; do
     expect_stale_tag "rvv_fused_$stage" "Vector axis changed for $stage at level 1"
 done

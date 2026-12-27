@@ -759,6 +759,8 @@ tiramisu::computation *tiramisu::computation::copy()
 
     new_c->access = isl_map_copy(this->access);
     new_c->is_let = this->is_let;
+    new_c->associated_let_stmts = this->associated_let_stmts;
+    if (get_predicate().is_defined()) new_c->add_predicate(get_predicate());
 
     DEBUG_INDENT(-4);
 
@@ -773,6 +775,47 @@ std::string computation::get_dimension_name_for_loop_level(int loop_level)
     std::string name = isl_map_get_dim_name(this->get_schedule(), isl_dim_out, dim);
     assert(name.size() > 0);
     return name;
+}
+
+// Loop bounds come from ISL, with explicit casts inserted by Tiramisu.
+// Strip the operators structurally. A parameter can itself be named
+// "forecast" or "cast", and must survive round-tripping through ISL.
+static tiramisu::expr schedule_bound(const tiramisu::expr &bound)
+{
+    if (bound.get_expr_type() != tiramisu::e_op) return bound;
+    if (bound.get_op_type() == tiramisu::o_cast) return schedule_bound(bound.get_operand(0));
+    return bound.apply_to_operands(schedule_bound);
+}
+
+// For a tile axis already confined to [0,width), either boundary may
+// clip a group. A prefix is partial exactly when some lane is missing,
+// regardless of the suffix coordinates. This works for a sparse domain
+// too. Avoid nested floors of piecewise bounds, which can leave unknown
+// divisions when ISL builds the AST for two clipped axes.
+static isl_set *partial_tile_prefixes(isl_map *schedule, int axis, int width)
+{
+    if (width < 2) return nullptr;
+    auto *points = isl_map_range(isl_map_copy(schedule));
+    auto *box = isl_set_universe(isl_set_get_space(points));
+    box = isl_set_lower_bound_si(box, isl_dim_set, axis, 0);
+    box = isl_set_upper_bound_si(box, isl_dim_set, axis, width - 1);
+    if (isl_set_is_subset(points, box) != isl_bool_true) {
+        isl_set_free(box);
+        isl_set_free(points);
+        return nullptr;
+    }
+    const int suffix = isl_set_dim(points, isl_dim_set) - axis - 1;
+    auto *present = isl_set_eliminate(points, isl_dim_set, axis + 1, suffix);
+    auto *missing = isl_set_subtract(box, present);
+    return isl_set_coalesce(isl_set_eliminate(missing, isl_dim_set, axis, 1));
+}
+
+// Piecewise bounds can duplicate the same schedule for several choices
+// of a minimum or maximum. Merge equivalent pieces before AST generation.
+static isl_map *compact_loop_schedule(isl_map *schedule)
+{
+    if (!schedule || isl_map_n_basic_map(schedule) < 2) return schedule;
+    return isl_map_coalesce(isl_map_remove_redundancies(isl_map_detect_equalities(schedule)));
 }
 
 /*
@@ -818,25 +861,8 @@ void tiramisu::computation::separate(int dim, tiramisu::expr N, int v, tiramisu:
     // We create the constraint (i < v*floor(N/v))
     DEBUG(3, tiramisu::str_dump("Constructing the constraint (i<v*floor(N/v))"));
     DEBUG(3, tiramisu::str_dump("Removing any cast operator in N."));
-    std::string N_without_cast = N.to_str();
-    while (N_without_cast.find("cast") != std::string::npos) // while there is a "cast" in the expression
-    {
-        // Remove "cast" from the string, we do not need it.
-        // An alternative to this would be to actually mutate the expression N and remove the cast
-        // operator, but that is more time consuming to implement than replacing the string directly.
-        int pos = N_without_cast.find("cast");
-        N_without_cast = N_without_cast.erase(pos, 4);
-    }
-
-    std::string lower_without_cast = lower_bound.to_str();
-    while (lower_without_cast.find("cast") != std::string::npos) // while there is a "cast" in the expression
-    {
-        // Remove "cast" from the string, we do not need it.
-        // An alternative to this would be to actually mutate the expression N and remove the cast
-        // operator, but that is more time consuming to implement than replacing the string directly.
-        int pos = lower_without_cast.find("cast");
-        lower_without_cast = lower_without_cast.erase(pos, 4);
-    }
+    const std::string N_without_cast = schedule_bound(N).to_str();
+    const std::string lower_without_cast = schedule_bound(lower_bound).to_str();
 
     std::string constraint;
     constraint = "";
@@ -874,9 +900,15 @@ void tiramisu::computation::separate(int dim, tiramisu::expr N, int v, tiramisu:
 
     //////////////////////////////////////////////////////////////////////////////
 
-    isl_set *constraint2_isl = isl_set_read_from_str(this->get_ctx(), constraint2.c_str());
-
-    if (isl_set_is_empty(isl_map_range(isl_map_intersect_range(isl_map_copy(this->get_schedule()), constraint2_isl))) == false)
+    auto *tail = partial_tile_prefixes(get_schedule(), loop_level_into_dynamic_dimension(dim), v);
+    auto *complete = tail ? isl_set_complement(isl_set_copy(tail)) :
+        isl_set_read_from_str(get_ctx(), constraint1.c_str());
+    if (!tail) tail = isl_set_read_from_str(get_ctx(), constraint2.c_str());
+    auto *partial = compact_loop_schedule(isl_map_intersect_range(isl_map_copy(get_schedule()), tail));
+    auto *main = compact_loop_schedule(isl_map_intersect_range(isl_map_copy(get_schedule()), complete));
+    const auto empty = isl_map_is_empty(partial);
+    if (!main || empty == isl_bool_error) ERROR("Unable to partition the scheduled loop.", true);
+    if (empty == isl_bool_false)
     {
         DEBUG(3, tiramisu::str_dump("The separate computation is not empty."));
 
@@ -893,10 +925,9 @@ void tiramisu::computation::separate(int dim, tiramisu::expr N, int v, tiramisu:
             this->get_data_type(),
             this->get_function());
 
-        // Set the schedule of the newly created computation (separated
-        // computation) to be equal to the schedule of the original computation.
-        isl_map *new_schedule = isl_map_copy(this->get_schedule());
-        this->get_last_update().set_schedule(new_schedule);
+        this->get_last_update().set_schedule(partial);
+        if (get_predicate().is_defined())
+            get_last_update().add_predicate(get_predicate());
 
         // Create the access relation of the separated computation.
         if (this->get_access_relation() != NULL)
@@ -908,20 +939,20 @@ void tiramisu::computation::separate(int dim, tiramisu::expr N, int v, tiramisu:
                                         isl_map_to_str(this->get_last_update().get_access_relation())));
         }
 
-        this->get_last_update().add_schedule_constraint("", constraint2.c_str());
-
-        // Mark the separated computation to be executed after the original (full)
-        // computation.
-        this->get_last_update().after(*this, dim);
+        // Order the entire full region before its remainder within each
+        // enclosing iteration. A split can rebase full groups to zero while
+        // the tail still uses the original (possibly negative) coordinates.
+        this->get_last_update().after(*this, dim - 1);
 
         DEBUG(3, tiramisu::str_dump("The separate computation:"); this->get_last_update().dump());
     }
     else
     {
+        isl_map_free(partial);
         DEBUG(3, tiramisu::str_dump("The separate computation is empty. Thus not added."));
     }
 
-    this->add_schedule_constraint("", constraint1.c_str());
+    this->set_schedule(main);
 
     DEBUG(3, tiramisu::str_dump("The original computation:"); this->dump());
 
@@ -1039,6 +1070,8 @@ void tiramisu::computation::separate_at(var _level, std::vector<tiramisu::expr> 
             // computation) to be equal to the schedule of the original computation.
             isl_map *new_schedule = isl_map_copy(this->get_schedule());
             this->get_update(last_update_computation).set_schedule(new_schedule);
+            if (get_predicate().is_defined())
+                get_update(last_update_computation).add_predicate(get_predicate());
 
             // Create the access relation of the separated computation (by replacing its name).
             if (this->get_access_relation() != NULL) {
@@ -1148,6 +1181,70 @@ tiramisu::buffer *tiramisu::computation::get_automatically_allocated_buffer()
     return this->automatically_allocated_buffer;
 }
 
+// Automatic storage is a dense box. Compute each axis over the complete
+// domain, without leaving inner sizes dependent on an enclosing iterator.
+static isl_set *storage_axis(isl_set *domain, int axis)
+{
+    int rank = isl_set_dim(domain, isl_dim_set);
+    auto *projected = isl_set_project_out(isl_set_copy(domain), isl_dim_set,
+                                          axis + 1, rank - axis - 1);
+    return isl_set_project_out(projected, isl_dim_set, 0, axis);
+}
+
+// An unscheduled input still owns storage. Use the same definitions for
+// its size and origin as for scheduled producers.
+static isl_set *storage_domain(const std::vector<tiramisu::computation *> &definitions)
+{
+    auto *domain = isl_set_copy(definitions.at(0)->get_iteration_domain());
+    for (size_t i = 1; i < definitions.size(); ++i)
+        domain = isl_set_union(domain, isl_set_copy(definitions[i]->get_iteration_domain()));
+    return domain;
+}
+
+static void map_automatic_storage(tiramisu::computation &stage, tiramisu::buffer *buffer, isl_set *domain)
+{
+    // A buffer sized as (upper-lower+1) must use (i-lower) at both the
+    // producer and every consumer. Preserve the user's original iterators.
+    const int rank = isl_set_dim(domain, isl_dim_set);
+    isl_set *origin = nullptr;
+    for (int i = 0; i < rank; ++i)
+    {
+        auto *minimum = isl_set_lexmin(storage_axis(domain, i));
+        origin = origin ? isl_set_flat_product(origin, minimum) : minimum;
+    }
+    if (!rank)
+    {
+        isl_set_free(domain);
+        stage.store_in(buffer);
+        return;
+    }
+    origin = isl_set_set_tuple_name(origin, stage.get_name().c_str());
+    auto *zero = isl_set_universe(isl_set_get_space(origin));
+    for (int i = 0; i < rank; ++i) zero = isl_set_fix_si(zero, isl_dim_set, i, 0);
+    const bool zero_based = isl_set_is_subset(origin, zero) == isl_bool_true;
+    isl_set_free(zero);
+    if (zero_based)
+    {
+        isl_set_free(origin);
+        isl_set_free(domain);
+        stage.store_in(buffer);
+        return;
+    }
+    auto *identity = isl_map_identity(isl_space_map_from_set(isl_set_get_space(domain)));
+    auto *shift = isl_map_from_domain_and_range(isl_set_universe(isl_set_get_space(domain)), origin);
+    auto *access = isl_map_sum(identity, isl_map_neg(shift));
+    access = isl_map_set_tuple_name(access, isl_dim_out, buffer->get_name().c_str());
+    access = isl_map_coalesce(access);
+    auto *covered = isl_map_domain(isl_map_copy(access));
+    if (isl_set_is_subset(domain, covered) != isl_bool_true ||
+        isl_map_is_single_valued(access) != isl_bool_true)
+        ERROR("Cannot determine automatic buffer origin for " << stage.get_name(), true);
+    stage.set_access(access);
+    isl_set_free(covered);
+    isl_set_free(domain);
+    isl_map_free(access);
+}
+
 std::vector<tiramisu::expr> computation::compute_buffer_size()
 {
     DEBUG_FCT_NAME(3);
@@ -1157,24 +1254,20 @@ std::vector<tiramisu::expr> computation::compute_buffer_size()
 
     // If the computation has an update, we first compute the union of all the
     // updates, then we compute the bounds of the union.
+    auto *union_iter_domain = storage_domain(get_updates());
     for (int i = 0; i < this->get_iteration_domain_dimensions_number(); i++)
     {
-        isl_set *union_iter_domain = isl_set_copy(this->get_update(0).get_iteration_domain());
-
-        for (int j = 1; j < this->get_updates().size(); j++)
-        {
-            isl_set *iter_domain = isl_set_copy(this->get_update(j).get_iteration_domain());
-            union_iter_domain = isl_set_union(union_iter_domain, iter_domain);
-        }
-
         DEBUG(3, tiramisu::str_dump("Extracting bounds of the following set:", isl_set_to_str(union_iter_domain)));
-        tiramisu::expr lower = utility::get_bound(union_iter_domain, i, false);
-        tiramisu::expr upper = utility::get_bound(union_iter_domain, i, true);
+        auto *axis = storage_axis(union_iter_domain, i);
+        tiramisu::expr lower = utility::get_bound(axis, 0, false);
+        tiramisu::expr upper = utility::get_bound(axis, 0, true);
+        isl_set_free(axis);
         tiramisu::expr diff = (upper - lower + 1);
 
         DEBUG(3, tiramisu::str_dump("Buffer dimension size (dim = " + std::to_string(i) + ") : "); diff.dump(false));
         dim_sizes.push_back(diff);
     }
+    isl_set_free(union_iter_domain);
 
     DEBUG_INDENT(-4);
 
@@ -1201,10 +1294,41 @@ tiramisu::computation *computation::store_at(tiramisu::computation &comp,
     DEBUG_INDENT(4);
 
     assert(L0_var.get_name().length() > 0);
-    std::vector<int> dimensions =
-        this->get_loop_level_numbers_from_dimension_names({L0_var.get_name()});
-    this->check_dimensions_validity(dimensions);
-    int L0 = dimensions[0];
+    // The allocation follows comp's loop nest. Its producer may use
+    // unrelated iterator names at the same depth.
+    if (comp.get_function() != get_function())
+        ERROR("store_at requires computations in the same function.", true);
+    const int L0 = comp.get_loop_level_numbers_from_dimension_names({L0_var.get_name()})[0];
+    if (L0 < root_dimension || L0 >= static_cast<int>(isl_set_dim(comp.get_iteration_domain(), isl_dim_set)))
+        ERROR("Invalid store_at level " << L0, true);
+
+    // Keep a root-ordered predecessor outside the allocation loop. When
+    // the producer is already scheduled, allocate before its first write.
+    // Inserting an allocation at a deeper level than the common prefix
+    // would shorten its lifetime and can expose uninitialized elements.
+    auto &reverse = get_function()->sched_graph_reversed;
+    auto *anchor = &comp;
+    int common = L0;
+    for (auto *node = &comp; node != this; )
+    {
+        auto *previous = node->get_predecessor();
+        if (!previous) break;
+        common = std::min(common, reverse.at(node).at(previous));
+        if (previous == this)
+        {
+            if (common < L0)
+                ERROR("store_at cannot preserve the producer lifetime for " << comp.get_name(), true);
+            anchor = this;
+        }
+        node = previous;
+    }
+    auto *prior = anchor->get_predecessor();
+    while (prior && reverse.at(anchor).at(prior) > L0)
+    {
+        anchor = prior;
+        prior = anchor->get_predecessor();
+    }
+    const int prior_level = prior ? reverse.at(anchor).at(prior) : root_dimension;
 
     tiramisu::buffer *buff = new tiramisu::buffer("_" + this->name + "_buffer",
             this->compute_buffer_size(),
@@ -1215,13 +1339,11 @@ tiramisu::computation *computation::store_at(tiramisu::computation &comp,
     this->automatically_allocated_buffer = buff;
 
     tiramisu::computation *allocation = buff->allocate_at(comp, L0);
-    this->store_in(buff);
-    if (comp.get_predecessor() != NULL)
-        allocation->between(
-            *(comp.get_predecessor()),
-            L0_var, comp, L0_var);
+    map_automatic_storage(*this, buff, storage_domain(get_updates()));
+    if (prior)
+        allocation->between(*prior, prior_level, *anchor, L0);
     else
-        allocation->before(comp, L0);
+        allocation->before(*anchor, L0);
 
     DEBUG_INDENT(-4);
 
@@ -1276,7 +1398,7 @@ bool computation::vectorize(var L, const Halide::Target &target)
         return false;
 
     // Tags are keyed by name, so they cannot distinguish multiple definitions.
-    // The tail created by separate() would also lose a statement predicate.
+    // Automatic vector selection still requires an unconditional statement.
     if (has_multiple_definitions() || get_predicate().is_defined())
         return false;
 
@@ -1944,17 +2066,33 @@ void tiramisu::computation::set_schedule(isl_map *map)
 
 void computation::set_low_level_schedule(std::string map_str)
 {
-    assert(!map_str.empty());
     assert(this->ctx != NULL);
 
     isl_map *map = isl_map_read_from_str(this->ctx, map_str.c_str());
-    assert(map != NULL);
-
     this->set_low_level_schedule(map);
 }
 
 void tiramisu::computation::set_low_level_schedule(isl_map *map)
 {
+    // A mismatched time-space tuple breaks the later composition with
+    // accesses. Diagnose it before switching the entire function to manual
+    // scheduling. Anonymous tuples inherit the computation name.
+    if (!map)
+        ERROR("Invalid low-level schedule for " << get_name(), true);
+    for (const auto side : {isl_dim_in, isl_dim_out})
+    {
+        const char *name = isl_map_get_tuple_name(map, side);
+        if (name && get_name() != name)
+            ERROR("Schedule tuple names must match " << get_name(), true);
+        if (!name)
+            map = isl_map_set_tuple_name(map, side, get_name().c_str());
+    }
+    const int dimensions = isl_map_dim(map, isl_dim_out);
+    if (!iteration_domain ||
+        isl_map_dim(map, isl_dim_in) != isl_set_dim(iteration_domain, isl_dim_set) ||
+        dimensions < 2 || dimensions % 2)
+        ERROR("Invalid schedule dimensions for " << get_name(), true);
+
     this->fct->use_low_level_scheduling_commands = true;
     this->set_schedule(map);
 }
@@ -2515,7 +2653,7 @@ void tiramisu::computation::allocate_and_map_buffer_automatically(tiramisu::argu
         this->get_function()->starting_computations.erase(allocation);
     }
 
-    this->store_in(buff);
+    map_automatic_storage(*this, buff, storage_domain(get_updates()));
 
     DEBUG_INDENT(-4);
 }
@@ -2548,6 +2686,20 @@ void tiramisu::computation::after(computation &comp, int level)
     DEBUG(3, tiramisu::str_dump("Scheduling " + this->get_name() + " to be executed after " +
                                 comp.get_name() + " at level " + std::to_string(level)));
 
+    // A computation has one incoming ordering edge. Validate the edge
+    // before mutating either graph, also in builds with NDEBUG.
+    if (get_function() != comp.get_function())
+        ERROR("Cannot order computations in different functions.", true);
+    auto *prior = get_predecessor();
+    if (prior && prior != &comp)
+        ERROR(get_name() << " already has a predecessor " << prior->get_name()
+                         << ". Use between() to insert a computation.", true);
+    if (this == &comp || (!prior && get_successor()))
+        for (auto *node = &comp; node; node = node->get_predecessor())
+            if (node == this)
+                ERROR("Ordering " << get_name() << " after " << comp.get_name()
+                                  << " would create a scheduling cycle.", true);
+
     auto &graph = this->get_function()->sched_graph;
 
     auto &edges = graph[&comp];
@@ -2567,9 +2719,6 @@ void tiramisu::computation::after(computation &comp, int level)
     this->get_function()->starting_computations.erase(this);
 
     this->get_function()->sched_graph_reversed[this][&comp] = level;
-
-    assert(this->get_function()->sched_graph_reversed[this].size() < 2 &&
-            "Node has more than one predecessor.");
 
     DEBUG(10, tiramisu::str_dump("sched_graph[" + comp.get_name() + ", " +
                                  this->get_name() + "] = " + std::to_string(level)));
@@ -5958,92 +6107,45 @@ isl_map *computation::intersect_map_domain_with_context(isl_map *map)
     return map;
 }
 
-/**
- * Assuming the set missing is the set of missing computations that will be
- * duplicated. The duplicated computations may needed to be shifted so that
- * they are executed with the original computation rather than being executed
- * after the original computation.
- * This function figures out the shift degree for each dimension of the missing
- * set.
- *
- * - For each dimension d in [0 to L]:
- *      * Project all the dimensions of the missing set except the dimension d.
- *      * The shift factor is obtained as follows:
- *              For the remaining the negative of the constant value of that dimension.
- */
-std::vector<int> get_shift_degrees(isl_set *missing, int L)
+// A missing point is a producer time tuple parameterized by the prefix
+// of the consumer loop that needs it. Replace that prefix directly. A
+// constant shift cannot represent p(2*i) or two distinct neighbors.
+static isl_map *place_missing_points(isl_set *missing, const std::vector<std::string> &prefix)
 {
-    DEBUG_FCT_NAME(3);
-    DEBUG_INDENT(4);
-
-    std::vector<int> shifts;
-
-    DEBUG(3, tiramisu::str_dump("Getting the shift degrees for the missing set."));
-    DEBUG(3, tiramisu::str_dump("The missing set is: ", isl_set_to_str(missing)));
-    DEBUG(3, tiramisu::str_dump("Get the shift degrees up to the loop level : " + std::to_string(L)));
-
-    for (int i = 0; i <= L; i++)
+    const std::string tuple = isl_set_get_tuple_name(missing);
+    auto place = [&](bool retain_coordinates) {
+        isl_map *map = isl_set_identity(isl_set_copy(missing));
+        for (size_t k = 0; k < prefix.size(); ++k)
+        {
+            const int d = loop_level_into_dynamic_dimension(k);
+            const int p = isl_map_find_dim_by_name(map, isl_dim_param, prefix[k].c_str());
+            if (p < 0)
+                ERROR("Missing compute_at prefix parameter " << prefix[k], true);
+            if (retain_coordinates)
+            {
+                // Several producer points can be needed at the same slot.
+                // Append their original indices as inner loops so every
+                // scheduled instance has exactly one inverse.
+                int tail = isl_map_dim(map, isl_dim_out);
+                map = isl_map_add_dims(map, isl_dim_out, 2);
+                map = isl_map_equate(map, isl_dim_in, d, isl_dim_out, tail);
+                map = isl_map_fix_si(map, isl_dim_out, tail + 1, 0);
+            }
+            map = isl_map_eliminate(map, isl_dim_out, d, 1);
+            map = isl_map_equate(map, isl_dim_param, p, isl_dim_out, d);
+            map = isl_map_project_out(map, isl_dim_param, p, 1);
+        }
+        return isl_map_set_tuple_name(map, isl_dim_out, tuple.c_str());
+    };
+    auto *map = place(false);
+    if (isl_map_is_injective(map) == isl_bool_false)
     {
-        isl_set *m = isl_set_copy(missing);
-        int dim = loop_level_into_dynamic_dimension(i);
-        int max_dim = loop_level_into_dynamic_dimension(L);
-        DEBUG(3, tiramisu::str_dump("The current dynamic dimension is: " + std::to_string(dim)));
-
-        DEBUG(3, tiramisu::str_dump("Projecting out all the dimensions of the set except the dimension " +
-                                    std::to_string(dim)));
-
-        if (dim != 0)
-        {
-            m = isl_set_project_out(m, isl_dim_set, 0, dim);
-            DEBUG(10, tiramisu::str_dump("Projecting " + std::to_string(dim) +
-                                         " dimensions starting from dimension 0."));
-        }
-
-        DEBUG(10, tiramisu::str_dump("After projection: ", isl_set_to_str(m)));
-
-        if (dim != max_dim)
-        {
-            int last_dim = isl_set_dim(m, isl_dim_set);
-            DEBUG(10, tiramisu::str_dump("Projecting " + std::to_string(last_dim - 1) +
-                                         " dimensions starting from dimension 1."));
-            m = isl_set_project_out(m, isl_dim_set, 1, last_dim - 1);
-        }
-
-        DEBUG(3, tiramisu::str_dump("After projection: ", isl_set_to_str(m)));
-
-        /**
-         * TODO: We assume that the set after projection is of the form
-         * [T0]->{[i0]: i0 = T0 + 1}
-         * which is in general the case, but we need to check that this
-         * is the case. If it is not the case, the computed shifts are wrong.
-         * i.e., check that we do not have any other dimension or parameter is
-         * involved in the constraint. The constraint should have the form
-         * dynamic_dimension = fixed_dimension + constant
-         * where tile_dimension is a fixed dimension and where constant is
-         * a literal constant not a symbolic constant. This constant will
-         * become the shift degree.
-         */
-        int c = (-1) * isl_set_get_const_dim(isl_set_copy(m), 0);
-
-        shifts.push_back(c);
-
-        DEBUG(3, tiramisu::str_dump("The constant value of the remaining dimension is: " + std::to_string(
-                                        c)));
+        isl_map_free(map);
+        map = place(true);
     }
-
-    if (ENABLE_DEBUG && DEBUG_LEVEL >= 3)
-    {
-        DEBUG_NO_NEWLINE(3, tiramisu::str_dump("Shift degrees are: "));
-        for (auto c : shifts)
-        {
-            tiramisu::str_dump(std::to_string(c) + " ");
-        }
-        tiramisu::str_dump("\n");
-    }
-
-    DEBUG_INDENT(-4);
-
-    return shifts;
+    if (isl_map_is_injective(map) != isl_bool_true)
+        ERROR("Cannot assign distinct compute_at positions.", true);
+    return map;
 }
 
 /**
@@ -6066,7 +6168,6 @@ std::vector<isl_set *> computation::compute_needed_and_produced(computation &con
     // Compute the access relation of the consumer computation.
     std::vector<isl_map *> accesses_vector;
     generator::get_rhs_accesses(consumer.get_function(), &consumer, accesses_vector, false);
-    assert(accesses_vector.size() > 0);
 
     DEBUG(3, tiramisu::str_dump("Computed RHS accesses:"));
     for (auto acc : accesses_vector)
@@ -6083,9 +6184,9 @@ std::vector<isl_set *> computation::compute_needed_and_produced(computation &con
 
     for (const auto a : accesses_vector)
     {
-        std::string range_name = isl_map_get_tuple_name(isl_map_copy(a), isl_dim_out);
+        const char *range_name = isl_map_get_tuple_name(a, isl_dim_out);
 
-        if (range_name == this->get_name())
+        if (range_name && range_name == this->get_name())
         {
             if (consumer_accesses == NULL)
                 consumer_accesses = isl_map_copy(a);
@@ -6097,17 +6198,70 @@ std::vector<isl_set *> computation::compute_needed_and_produced(computation &con
                 consumer_accesses = isl_map_union(isl_map_copy(a), consumer_accesses);
             }
         }
+        isl_map_free(a);
     }
 
+    if (!consumer_accesses)
+        ERROR("compute_at requires a consumer that reads " << get_name(), true);
     DEBUG(10, tiramisu::str_dump("Union computed."));
+
+    // A domain can be split across disjoint statements (for example
+    // interior and boundary updates). Include reads on those pieces when
+    // they share the consumer's coordinate system. Restrict each access
+    // before union so a neighbor is never extrapolated past its own domain.
+    consumer_accesses = isl_map_intersect_domain(consumer_accesses, isl_set_copy(consumer_domain));
+    if (L >= 0)
+    {
+        const auto *name = consumer.get_name().c_str();
+        for (auto *other : get_function()->get_computations())
+        {
+            if (other == this || other == &consumer || !other->should_schedule_this_computation() ||
+                !other->get_schedule() || !other->get_expr().is_defined() || other->is_wait() ||
+                other->get_iteration_domain_dimensions_number() != consumer.get_iteration_domain_dimensions_number())
+                continue;
+            auto *schedule = isl_map_set_tuple_name(isl_map_copy(other->get_schedule()), isl_dim_in, name);
+            schedule = isl_map_set_tuple_name(schedule, isl_dim_out, name);
+            // Schedules carry their original disjoint domains. Check that
+            // they are restrictions of one affine coordinate transform.
+            auto *combined = isl_map_union(isl_map_copy(consumer_sched), schedule);
+            auto *hull = isl_map_from_basic_map(isl_map_affine_hull(isl_map_copy(combined)));
+            const bool same = isl_map_is_single_valued(hull) == isl_bool_true &&
+                              isl_map_is_injective(combined) == isl_bool_true;
+            isl_map_free(hull);
+            auto *piece = isl_set_set_tuple_name(isl_set_copy(other->get_iteration_domain()), name);
+            if (same && isl_set_is_disjoint(consumer.get_iteration_domain(), piece) == isl_bool_true)
+            {
+                std::vector<isl_map *> reads;
+                generator::get_rhs_accesses(get_function(), other, reads, false);
+                bool used = false;
+                for (auto *read : reads)
+                {
+                    const char *source = isl_map_get_tuple_name(read, isl_dim_out);
+                    if (source && get_name() == source)
+                    {
+                        read = isl_map_set_tuple_name(read, isl_dim_in, name);
+                        read = isl_map_intersect_domain(read, isl_set_copy(piece));
+                        consumer_accesses = isl_map_union(consumer_accesses, read);
+                        used = true;
+                    }
+                    else isl_map_free(read);
+                }
+                if (used)
+                {
+                    consumer_domain = isl_set_union(consumer_domain, isl_set_copy(piece));
+                    std::swap(consumer_sched, combined);
+                }
+            }
+            isl_map_free(combined);
+            isl_set_free(piece);
+        }
+    }
 
     DEBUG(10, tiramisu::str_dump("Intersecting the range and the domain of the following consumer_accesses: ", isl_map_to_str(consumer_accesses)));
     DEBUG(10, tiramisu::str_dump("with the following iteration domain: ", isl_set_to_str(this->get_iteration_domain())));
 
     consumer_accesses = isl_map_intersect_range(consumer_accesses,
                         isl_set_copy(this->get_iteration_domain()));
-    consumer_accesses = isl_map_intersect_domain(consumer_accesses,
-                        isl_set_copy(consumer.get_iteration_domain()));
     consumer_accesses = this->simplify(consumer_accesses);
 
     DEBUG(3, tiramisu::str_dump("Accesses after keeping only those that have the producer in the range: "));
@@ -6242,19 +6396,32 @@ std::vector<isl_set *> computation::compute_needed_and_produced(computation &con
  * - Order the redundant computation after the original at level L.
  * - Order the consumer after the redundant at level L.
  */
-// TODO: Test the case when \p consumer does not consume this computation.
 void computation::compute_at(computation &consumer, int L)
 {
     DEBUG_FCT_NAME(3);
     DEBUG_INDENT(4);
 
-    assert(L > 0);
+    // Root (-1) and the outermost loop (0) are both valid. Check the
+    // original schedules before alignment can introduce padding.
+    if (&consumer == this || get_function() != consumer.get_function())
+        ERROR("compute_at requires distinct stages in the same function.", true);
+    if (!get_schedule() || !consumer.get_schedule() || L < root_dimension ||
+        L >= get_loop_levels_number() || L >= consumer.get_loop_levels_number())
+        ERROR("Invalid compute_at level " << L, true);
 
-    int dim = loop_level_into_static_dimension(L);
-
-    assert(this->get_schedule() != NULL);
-    assert(dim < (signed int) isl_map_dim(isl_map_copy(this->get_schedule()), isl_dim_out));
-    assert(dim >= computation::root_dimension);
+    // A prior store_at or explicit order may have attached an incoming
+    // edge to the consumer. Splice a detached producer into that edge,
+    // preserving its depth. Hoisting past the predecessor could shorten
+    // an allocation's lifetime or reorder dependencies.
+    auto *prior = consumer.get_predecessor();
+    const bool insert = prior && prior != this;
+    int prior_level = root_dimension;
+    if (insert)
+    {
+        prior_level = get_function()->sched_graph_reversed.at(&consumer).at(prior);
+        if (get_predecessor() || get_successor() || prior_level > L)
+            ERROR("compute_at cannot preserve the existing order for " << consumer.get_name(), true);
+    }
 
     this->get_function()->align_schedules();
 
@@ -6263,7 +6430,7 @@ void computation::compute_at(computation &consumer, int L)
           tiramisu::str_dump(" to be computed at the loop nest of the consumer ");
           tiramisu::str_dump(consumer.get_name());
           tiramisu::str_dump(" at dimension ");
-          tiramisu::str_dump(std::to_string(dim)));
+          tiramisu::str_dump(std::to_string(loop_level_into_static_dimension(L))));
     DEBUG(3, tiramisu::str_dump("Original schedule: ", isl_map_to_str(this->get_schedule())));
 
     // Compute needed
@@ -6273,163 +6440,38 @@ void computation::compute_at(computation &consumer, int L)
     isl_set *needed = needed_and_produced[0];
     isl_set *producer_domain = needed_and_produced[1];
 
-    // Compute missing = needed - producer
-    // First, rename the needed to have the same space name as produced
-    needed = isl_set_set_tuple_name(needed, isl_set_get_tuple_name(isl_set_copy(producer_domain)));
+    needed = isl_set_set_tuple_name(needed, isl_set_get_tuple_name(producer_domain));
+    isl_set *missing = this->simplify(isl_set_subtract(needed, producer_domain));
+    const auto empty = isl_set_is_empty(missing);
+    if (empty == isl_bool_error)
+        ERROR("Cannot determine the required producer domain.", true);
 
-    /*
-     * The isl_set_subtract function is not well documented. Here is a test that indicates what is does exactly.
-     * S1: { S[i, j] : i >= 0 and i <= 100 and j >= 0 and j <= 100 }
-     * S2: { S[i, j] : i >= 0 and i <= 50 and j >= 0 and j <= 50 }
-     * isl_set_subtract(S2, S1): { S[i, j] : 1 = 0 }
-     * isl_set_subtract(S1, S2): { S[i, j] : (i >= 51 and i <= 100 and j >= 0 and j <= 100) or (i >= 0 and i <= 50 and j >= 51 and j <= 100) }
-     *
-     * So isl_set_subtract(S1, S2) = S1 - S2.
-     */
-    isl_set *missing = isl_set_subtract(isl_set_copy(needed), isl_set_copy(producer_domain));
-    missing = this->simplify(missing);
-    DEBUG(3, tiramisu::str_dump("Missing = needed - producer = ", isl_set_to_str(missing)));
-    DEBUG(3, tiramisu::str_dump("")); DEBUG(3, tiramisu::str_dump(""));
-    isl_set *original_missing = isl_set_copy(missing);
-
-    if (!isl_set_is_empty(missing))
+    if (!empty)
     {
-        std::vector<int> shift_degrees = get_shift_degrees(isl_set_copy(missing), L);
-
-        // Now replace the parameters by existential variables and remove them
-        if (L + 1 > 0)
+        auto *placement = place_missing_points(missing, param_names);
+        auto *schedule = isl_map_apply_range(isl_map_copy(get_schedule()), placement);
+        if (isl_map_is_injective(schedule) != isl_bool_true)
+            ERROR("Cannot recover the original compute_at indices.", true);
+        schedule = isl_map_set_const_dim(schedule, 0, ++duplicate_number);
+        auto *extra = this->copy();
+        extra->set_schedule(schedule);
+        updates.push_back(extra);
+        if (insert)
         {
-            int pos_last_dim = isl_set_dim(missing, isl_dim_set);
-            std::string space_name = isl_set_get_tuple_name(missing);
-            missing = isl_set_add_dims(missing, isl_dim_set, L + 1);
-            missing = isl_set_set_tuple_name(missing, space_name.c_str());
-
-            // Set the names of the new dimensions.
-            for (int i = 0; i <= L; i++)
-            {
-                missing = isl_set_set_dim_name(missing, isl_dim_set, pos_last_dim + i,
-                                               ("p" + param_names[i]).c_str());
-            }
-
-            /* Go through all the constraints of the set "missing" and replace them with new constraints.
-             * In the new constraints, each coefficient of a param is replaced by a coefficient to the new
-             * dynamic variables. Later, these dynamic variables are projected out to create existential
-             * variables.
-             *
-             * For each basic set in a set
-             *      For each constraint in a basic set
-             *          For each parameter variable created previously
-             *              If the constraint involves that parameter
-             *                  Read the coefficient of the parameter.
-             *                  Set the coefficient of the corresponding variable into that coefficient
-             *                  and set the coefficient of the parameter to 0.
-             * Project out the dynamic variables.  The parameters are kept but are not used at all in the
-             * constraints of "missing".
-             */
-            isl_set *new_missing = isl_set_universe(isl_space_copy(isl_set_get_space(isl_set_copy(missing))));
-            isl_basic_set_list *bset_list = isl_set_get_basic_set_list(isl_set_copy(missing));
-            for (int i = 0; i < isl_set_n_basic_set(missing); i++)
-            {
-                isl_basic_set *bset = isl_basic_set_list_get_basic_set(isl_basic_set_list_copy(bset_list), i);
-                isl_basic_set *new_bset = isl_basic_set_universe(isl_space_copy(isl_basic_set_get_space(
-                                              isl_basic_set_copy(bset))));
-                isl_constraint_list *cst_list = isl_basic_set_get_constraint_list(bset);
-                isl_space *sp = isl_basic_set_get_space(bset);
-                DEBUG(10, tiramisu::str_dump("Retrieving the constraints of the bset:",
-                                             isl_set_to_str(isl_set_from_basic_set(isl_basic_set_copy(bset)))));
-                DEBUG(10, tiramisu::str_dump("Number of constraints: " + std::to_string(
-                                                 isl_constraint_list_n_constraint(cst_list))));
-                DEBUG(10, tiramisu::str_dump("List of constraints: "); isl_constraint_list_dump(cst_list));
-
-                for (int j = 0; j < isl_constraint_list_n_constraint(cst_list); j++)
-                {
-                    DEBUG(10, tiramisu::str_dump("Checking the constraint number " + std::to_string(j)));
-                    isl_constraint *cst = isl_constraint_list_get_constraint(cst_list, j);
-                    DEBUG_NO_NEWLINE(10, tiramisu::str_dump("Constraint: "); isl_constraint_dump(cst));
-                    for (auto const p : param_names)
-                    {
-                        int pos = isl_space_find_dim_by_name(sp, isl_dim_param, p.c_str());
-                        if (isl_constraint_involves_dims(cst, isl_dim_param, pos, 1))
-                        {
-                            DEBUG(10, tiramisu::str_dump("Does the constraint involve the parameter " + p + "? Yes."));
-                            DEBUG_NO_NEWLINE(10, tiramisu::str_dump("Modifying the constraint. The original constraint:");
-                                             isl_constraint_dump(cst));
-                            isl_val *coeff = isl_constraint_get_coefficient_val(cst, isl_dim_param, pos);
-                            cst = isl_constraint_set_coefficient_si(cst, isl_dim_param, pos, 0);
-                            int pos2 = isl_space_find_dim_by_name(sp, isl_dim_set, ("p" + p).c_str());
-                            cst = isl_constraint_set_coefficient_val(cst, isl_dim_set, pos2, isl_val_copy(coeff));
-                            DEBUG_NO_NEWLINE(10, tiramisu::str_dump("The new constraint:"); isl_constraint_dump(cst));
-                        }
-                        else
-                        {
-                            DEBUG(10, tiramisu::str_dump("Does the constraint involve the parameter " + p + "? No."));
-                        }
-                    }
-                    DEBUG(10, tiramisu::str_dump(""));
-
-                    new_bset = isl_basic_set_add_constraint(new_bset, isl_constraint_copy(cst));
-                }
-
-                DEBUG(10, tiramisu::str_dump("The basic set after modifying the constraints:");
-                      isl_basic_set_dump(new_bset));
-
-                // In the first time, restrict the universal new_missing with the new bset,
-                // in the next times compute the union of the bset with new_missing.
-                if (i == 0)
-                {
-                    new_missing = isl_set_intersect(new_missing, isl_set_from_basic_set(new_bset));
-                }
-                else
-                {
-                    new_missing = isl_set_union(new_missing, isl_set_from_basic_set(new_bset));
-                }
-
-                DEBUG(10, tiramisu::str_dump("The new value of missing (after intersecting with the new bset):");
-                      isl_set_dump(new_missing));
-
-            }
-            missing = new_missing;
-
-            // Project out the set dimensions to make them existential variables
-            missing = isl_set_project_out(missing, isl_dim_set, pos_last_dim, L + 1);
-            int pos_first_param = isl_space_find_dim_by_name(isl_set_get_space(missing), isl_dim_param,
-                                  param_names[0].c_str());
-            missing = isl_set_project_out(missing, isl_dim_param, pos_first_param, L + 1);
-            missing = isl_set_set_tuple_name(missing, space_name.c_str());
-
-            DEBUG(3, tiramisu::str_dump("Missing before replacing the parameters with existential variables: ",
-                                        isl_set_to_str(original_missing)));
-            DEBUG(3, tiramisu::str_dump("Missing after replacing the parameters with existential variables: ",
-                                        isl_set_to_str(missing)));
-            DEBUG(3, tiramisu::str_dump(""));
+            extra->between(*prior, prior_level, consumer, L);
+            between(*extra, L, consumer, L);
         }
-        // Duplicate the producer using the missing set which is in the time-processor domain.
-        tiramisu::computation *original_computation = this;
-        tiramisu::computation *duplicated_computation = this->duplicate("", isl_set_to_str(missing));
-        this->updates.push_back(duplicated_computation);
-        DEBUG(3, tiramisu::str_dump("Producer duplicated. Dumping the schedule of the original computation."));
-        original_computation->dump_schedule();
-        DEBUG(3, tiramisu::str_dump("Dumping the schedule of the duplicate computation."));
-        duplicated_computation->dump_schedule();
-
-        DEBUG(3, tiramisu::str_dump("Now setting the duplicate with regard to the other computations."));
-        original_computation->after((*duplicated_computation), L);
-        consumer.after((*original_computation), L);
-
-        // Computing the shift degrees.
-        for (int i = 0; i <= L; i++)
-            if (shift_degrees[i] != 0)
-            {
-                DEBUG(3, tiramisu::str_dump("Now shifting the duplicate by " + std::to_string(
-                                                shift_degrees[i]) + " at loop level " + std::to_string(i)));
-                duplicated_computation->shift(i, shift_degrees[i]);
-            }
+        else
+        {
+            after(*extra, L);
+            consumer.after(*this, L);
+        }
     }
+    else if (insert)
+        between(*prior, prior_level, consumer, L);
     else
-    {
-        tiramisu::computation *original_computation = this;
-        consumer.after((*original_computation), L);
-    }
+        consumer.after(*this, L);
+    isl_set_free(missing);
     DEBUG(3, tiramisu::str_dump("Dumping the schedule of the producer and consumer."));
     this->dump_schedule();
     consumer.dump_schedule();
@@ -7083,6 +7125,24 @@ bool computation::separateAndSplit(tiramisu::var L0, int sizeX)
 }
 
 
+// A tail split can restrict a previously tagged inner loop without moving
+// it. Check the entire vector-coordinate prefix on both disjoint domains.
+static bool preserves_vector_partition(isl_map *before, isl_map *full, isl_map *tail)
+{
+    if (!full || !tail || isl_map_is_empty(full) != isl_bool_false)
+        return false;
+    auto *a = isl_map_domain(isl_map_copy(full));
+    auto *b = isl_map_domain(isl_map_copy(tail));
+    const bool disjoint = isl_set_is_disjoint(a, b) == isl_bool_true;
+    isl_set_free(a);
+    isl_set_free(b);
+    if (!disjoint) return false;
+    auto *combined = isl_map_union(isl_map_copy(full), isl_map_copy(tail));
+    const bool same = combined && isl_map_is_equal(combined, before) == isl_bool_true;
+    isl_map_free(combined);
+    return same;
+}
+
 bool computation::separateAndSplit(int L0, int v)
 {
     DEBUG_FCT_NAME(3);
@@ -7109,15 +7169,7 @@ bool computation::separateAndSplit(int L0, int v)
         tiramisu::expr(o_cast, global::get_loop_iterator_data_type(),
                        tiramisu::utility::get_bound(this->get_time_processor_domain(), L0, false, true));
 
-    std::string lower_without_cast = loop_lower_bound.to_str();
-    while (lower_without_cast.find("cast") != std::string::npos) // while there is a "cast" in the expression
-    {
-        // Remove "cast" from the string, we do not need it.
-        // An alternative to this would be to actually mutate the expression N and remove the cast
-        // operator, but that is more time consuming to implement than replacing the string directly.
-        int pos = lower_without_cast.find("cast");
-        lower_without_cast = lower_without_cast.erase(pos, 4);
-    }
+    const std::string lower_without_cast = schedule_bound(loop_lower_bound).to_str();
 
     tiramisu::expr loop_bound = loop_upper_bound - loop_lower_bound +
             tiramisu::expr(o_cast, global::get_loop_iterator_data_type(), tiramisu::expr((int32_t) 1));
@@ -7139,19 +7191,67 @@ bool computation::separateAndSplit(int L0, int v)
      * two different schedules.  Their schedule restricts them to a smaller domain
      * (the full or the separated domains) and schedule one after the other.
      */
-    // A strictly inner split can partition the statement into full and
-    // remainder definitions. Only a still-valid outer tag on the original
-    // definition may follow its restricted domain.
+    // Never refresh an already stale tag or a tag on the transformed axis.
     auto &tags = get_function()->vector_dimensions;
-    std::vector<size_t> enclosing;
+    const size_t previous_updates = get_updates().size();
+    // Earlier inner separations may already have left a remainder fused
+    // to this axis. Keep those disjoint pieces on the same coordinates
+    // when splitting the outer loop, including the corner of both tails.
+    auto &reverse = get_function()->sched_graph_reversed;
+    std::vector<computation *> nested;
+    for (size_t i = 1; i < previous_updates; ++i) {
+        auto *part = get_updates()[i];
+        auto *parent = part->get_predecessor();
+        if (part->get_first_definition() != this || !parent ||
+            (parent != this && std::find(nested.begin(), nested.end(), parent) == nested.end()) ||
+            reverse.at(part).at(parent) < L0 || !part->get_expr().is_equal(get_expr()))
+            continue;
+        auto *a = isl_map_domain(isl_map_copy(get_schedule()));
+        auto *b = isl_map_domain(isl_map_copy(part->get_schedule()));
+        if (isl_set_is_disjoint(a, b) == isl_bool_true) nested.push_back(part);
+        isl_set_free(a);
+        isl_set_free(b);
+    }
+    std::vector<size_t> unchanged;
     for (size_t i = 0; i < tags.size(); ++i) {
         const auto &tag = tags[i];
-        if (tag.manual_source != this || tag.level >= L0 || !tag.coordinates) continue;
+        if (tag.manual_source != this || tag.level == L0 || !tag.coordinates) continue;
         const auto before = vector_coordinates(tag.level);
         if (before && isl_map_is_equal(before.get(), tag.coordinates.get()) == isl_bool_true)
-            enclosing.push_back(i);
+            unchanged.push_back(i);
     }
     this->separate(L0, loop_bound, v,loop_lower_bound);
+
+    computation *outer_tail = get_updates().size() > previous_updates ? &get_last_update() : nullptr;
+    if (outer_tail && !nested.empty()) {
+        const int shared = loop_level_into_dynamic_dimension(L0) + 1;
+        auto *prefix = isl_map_range(isl_map_copy(outer_tail->get_schedule()));
+        prefix = isl_set_project_out(prefix, isl_dim_set, shared, isl_set_dim(prefix, isl_dim_set) - shared);
+        std::unordered_map<computation *, computation *> tails{{this, outer_tail}};
+        for (auto *part : nested) {
+            auto *old = part->get_schedule();
+            auto *region = isl_set_add_dims(isl_set_copy(prefix), isl_dim_set,
+                                             isl_map_dim(old, isl_dim_out) - shared);
+            region = isl_set_set_tuple_name(region, part->get_name().c_str());
+            auto *corner = isl_map_intersect_range(isl_map_copy(old), region);
+            if (isl_map_is_empty(corner) == isl_bool_true) {
+                isl_map_free(corner);
+                continue;
+            }
+            part->set_schedule(isl_map_subtract(isl_map_copy(old), isl_map_copy(corner)));
+            add_definitions(isl_set_to_str(part->get_iteration_domain()), part->get_expr(),
+                            part->should_schedule_this_computation(), part->get_data_type(), get_function());
+            auto *copy = &get_last_update();
+            copy->set_schedule(corner);
+            copy->access = isl_map_copy(part->get_access_relation());
+            if (part->get_predicate().is_defined()) copy->add_predicate(part->get_predicate());
+            auto *parent = part->get_predecessor();
+            if (!tails.count(parent)) ERROR("Cannot place a nested remainder.", true);
+            copy->after(*tails.at(parent), reverse.at(part).at(parent));
+            tails[part] = copy;
+        }
+        isl_set_free(prefix);
+    }
 
     // Make a copy of the schedule before splitting so that we revert the
     // schedule if splitting did not have any effect (i.e., did not happen).
@@ -7179,15 +7279,33 @@ bool computation::separateAndSplit(int L0, int v)
     {
          split_happened = true;
          DEBUG(3, tiramisu::str_dump("Split happenned."));
+         for (auto *part : nested) {
+             auto *parent = part->get_predecessor();
+             const int shared = reverse.at(part).at(parent);
+             part->split_with_lower_bound(L0, v, lower_without_cast);
+             part->after(*parent, shared + 1);
+         }
+         for (auto &tag : get_function()->unroll_dimensions)
+             if (std::get<0>(tag) == get_name() && std::get<1>(tag) > L0)
+                 ++std::get<1>(tag);
     }
 
     this->get_function()->align_schedules();
 
-    for (size_t i : enclosing) {
+    for (size_t i : unchanged) {
         auto &tag = tags[i];
         const auto after = vector_coordinates(tag.level);
-        if (after && isl_map_is_subset(after.get(), tag.coordinates.get()) == isl_bool_true)
-            tag.coordinates = after;
+        if (tag.level < L0) {
+            // An inner split preserves the coordinates of enclosing axes.
+            if (after && isl_map_is_subset(after.get(), tag.coordinates.get()) == isl_bool_true)
+                tag.coordinates = after;
+        } else if (!split_happened && outer_tail) {
+            // Unrolling a complete outer tile may only separate a tail.
+            // A real split shifts the inner axis and must still be rejected.
+            const auto tail = outer_tail->vector_coordinates(tag.level);
+            if (preserves_vector_partition(tag.coordinates.get(), after.get(), tail.get()))
+                tag.coordinates = after;
+        }
     }
     DEBUG_INDENT(-4);
 
@@ -7436,7 +7554,16 @@ void computation::split_with_lower_bound(int L0, int sizeX, std::string lower_bo
     int n_dims = isl_map_dim(this->get_schedule(), isl_dim_out);
     std::vector<isl_id *> dimensions;
     std::vector<std::string> dimensions_str;
-    std::string map = "{";
+    // The lower bound may also depend on a named runtime parameter.
+    // Declare those in the transformation map as well as in the schedule.
+    std::string params;
+    for (int i = 0; i < isl_map_dim(schedule, isl_dim_param); ++i) {
+        if (const char *name = isl_map_get_dim_name(schedule, isl_dim_param, i)) {
+            if (!params.empty()) params += ",";
+            params += name;
+        }
+    }
+    std::string map = params.empty() ? "{" : "[" + params + "] -> {";
 
     // -----------------------------------------------------------------
     // Preparing a map to split the duplicate computation.
@@ -7556,7 +7683,7 @@ void computation::split_with_lower_bound(int L0, int sizeX, std::string lower_bo
 
     DEBUG(3, tiramisu::str_dump("Schedule after splitting: ", isl_map_to_str(schedule)));
 
-    this->set_schedule(schedule);
+    this->set_schedule(compact_loop_schedule(schedule));
 
     DEBUG_INDENT(-4);
 }
@@ -8381,18 +8508,15 @@ isl_set *tiramisu::computation::get_iteration_domain() const
 }
 
 computation * computation::get_predecessor() {
-    auto &reverse_graph = this->get_function()->sched_graph_reversed[this];
-
-    if (reverse_graph.empty())
-        return nullptr;
-    return reverse_graph.begin()->first;
+    const auto &graph = get_function()->sched_graph_reversed;
+    const auto edges = graph.find(this);
+    return edges == graph.end() || edges->second.empty() ? nullptr : edges->second.begin()->first;
 }
 
- computation * computation::get_successor() {
-    auto &reverse_graph = this->get_function()->sched_graph[this];
-    if (reverse_graph.empty())
-        return nullptr;
-    return reverse_graph.begin()->first;
+computation * computation::get_successor() {
+    const auto &graph = get_function()->sched_graph;
+    const auto edges = graph.find(this);
+    return edges == graph.end() || edges->second.empty() ? nullptr : edges->second.begin()->first;
 }
 
 /**

@@ -139,6 +139,11 @@ public:
         global::loop_iterator_type = t;
     }
 
+    // Compatibility spelling for generators using the original iterator API.
+    static void set_loop_iterator_default_data_type(primitive_t t) {
+        set_loop_iterator_type(t);
+    }
+
     static primitive_t get_loop_iterator_data_type()
     {
         return global::loop_iterator_type;

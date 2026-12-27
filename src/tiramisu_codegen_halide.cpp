@@ -405,125 +405,91 @@ bool access_is_affine(const tiramisu::expr &exp)
     return affine;
 }
 
-/**
- * access_dimension:
- *      The dimension of the access. For example, the access
- *      C0(i0, i1, i2) have three access dimensions: i0, i1 and i2.
- * access_expression:
- *      The expression of the access.
- *      This expression is parsed recursively (by calling get_constraint_for_access)
- *      and is gradually used to update the constraint.
- * access_relation:
- *      The access relation that represents the access.
- * cst:
- *      The constraint that defines the access and that is being constructed.
- *      Different calls to get_constraint_for_access modify this constraint
- *      gradually until the final constraint is created. Only the final constraint
- *      is added to the access_relation.
- * coeff:
- *      The coefficient in which all the dimension coefficients of the constraint
- *      are going to be multiplied. This coefficient is used to implement o_minus,
- *      o_mul and o_sub.
- */
-isl_constraint *generator::get_constraint_for_access(int access_dimension,
-                                                     const tiramisu::expr &access_expression,
-                                                     isl_map *access_relation,
-                                                     isl_constraint *cst,
-                                                     int coeff,
-                                                     const tiramisu::function *fct)
+// Establish the final space before constructing any constraints. Adding a
+// parameter halfway through a subscript would discard the coefficients of
+// earlier terms and leave other dimensions in a different space.
+static isl_map *declare_access_parameters(isl_map *relation, const expr &index)
 {
-    // An e_val can appear in an expression passed to this function in two cases:
-    // I- the e_val refers to the constant of the constraint (for example in
-    // "i + 1", the "+1" refers to the constant of the constraint).
-    // II- the e_val is a coefficient of a dimension. For example, in "2*i"
-    // the "+2" is a coefficient of "i".
-    //
-    // The case (I) is handled in the following block, while the case (II)
-    // is handled in the block handling o_mul. The "+2" in that case is
-    // used to update coeff.
-    if (access_expression.get_expr_type() == tiramisu::e_val)
-    {
-        int64_t val = coeff * access_expression.get_int_val() -
-                      isl_val_get_num_si(isl_constraint_get_constant_val(cst));
-        cst = isl_constraint_set_constant_si(cst, -val);
-        DEBUG(3, tiramisu::str_dump("Assigning -(coeff * access_expression.get_int_val() - isl_val_get_num_si(isl_constraint_get_constant_val(cst))) to the cst dimension. The value assigned is : "
-                                    + std::to_string(-val)));
+    if (index.get_expr_type() == e_var) {
+        const std::string &name = index.get_name();
+        if (isl_map_find_dim_by_name(relation, isl_dim_in, name.c_str()) < 0 &&
+            isl_map_find_dim_by_name(relation, isl_dim_param, name.c_str()) < 0) {
+            const int pos = isl_map_dim(relation, isl_dim_param);
+            relation = isl_map_add_dims(relation, isl_dim_param, 1);
+            relation = isl_map_set_dim_name(relation, isl_dim_param, pos, name.c_str());
+        }
+    } else if (index.get_expr_type() == e_op) {
+        for (int i = 0; i < index.get_n_arg(); ++i)
+            relation = declare_access_parameters(relation, index.get_operand(i));
     }
-    else if (access_expression.get_expr_type() == tiramisu::e_var)
-    {
-        assert(!access_expression.get_name().empty());
+    return relation;
+}
 
-        DEBUG(3, tiramisu::str_dump("Looking for a dimension named ");
-                tiramisu::str_dump(access_expression.get_name());
-                tiramisu::str_dump(" in the domain of ", isl_map_to_str(access_relation)));
-        int dim0 = isl_space_find_dim_by_name(isl_map_get_space(access_relation),
-                                              isl_dim_in,
-                                              access_expression.get_name().c_str());
-        if (dim0 >= 0)
-        {
-            int current_coeff = -isl_val_get_num_si(isl_constraint_get_coefficient_val(cst, isl_dim_in, dim0));
-            coeff = current_coeff + coeff;
-            cst = isl_constraint_set_coefficient_si(cst, isl_dim_in, dim0, -coeff);
-            DEBUG(3, tiramisu::str_dump("Dimension found. Assigning -1 to the input coefficient of dimension " +
-                                        std::to_string(dim0)));
-        }
-        else
-        {
-            DEBUG(3, tiramisu::str_dump("Dimension not found. Adding dimension as a parameter."));
-            access_relation = isl_map_add_dims(access_relation, isl_dim_param, 1);
-            int pos = isl_map_dim(access_relation, isl_dim_param);
-            isl_id *param_id = isl_id_alloc(fct->get_isl_ctx(), access_expression.get_name().c_str (), NULL);
-            access_relation = isl_map_set_dim_id(access_relation, isl_dim_param, pos - 1, param_id);
-            isl_local_space *ls2 = isl_local_space_from_space(isl_map_get_space(access_relation));
-            cst = isl_constraint_alloc_equality(ls2);
-            cst = isl_constraint_set_coefficient_si(cst, isl_dim_param, pos - 1, -coeff);
-            cst = isl_constraint_set_coefficient_si(cst, isl_dim_out, access_dimension, 1);
-            DEBUG(3, tiramisu::str_dump("After adding a parameter:", isl_map_to_str(access_relation)));
-        }
+static isl_val *access_integer(isl_ctx *ctx, const expr &value)
+{
+    if (value.get_data_type() == p_uint64)
+        return isl_val_read_from_str(ctx, std::to_string(value.get_uint64_value()).c_str());
+    const auto n = value.get_int_val();
+    if (n >= LONG_MIN && n <= LONG_MAX)
+        return isl_val_int_from_si(ctx, static_cast<long>(n));
+    return isl_val_read_from_str(ctx, std::to_string(n).c_str());
+}
+
+// Accumulate output - index = 0. ISL values keep nested factors, negative
+// constants and repeated terms exact until we lower the resulting expression.
+// Each call consumes its coefficient and constraint, and borrows the map.
+static isl_constraint *accumulate_access(isl_map *relation, isl_constraint *cst,
+                                         const expr &index, isl_val *coefficient)
+{
+    if (index.get_expr_type() == e_val) {
+        auto *term = isl_val_mul(coefficient, access_integer(isl_map_get_ctx(relation), index));
+        auto *sum = isl_val_sub(isl_constraint_get_constant_val(cst), term);
+        return isl_constraint_set_constant_val(cst, sum);
     }
-    else if (access_expression.get_expr_type() == tiramisu::e_op)
-    {
-        if (access_expression.get_op_type() == tiramisu::o_add)
-        {
-            tiramisu::expr op0 = access_expression.get_operand(0);
-            tiramisu::expr op1 = access_expression.get_operand(1);
-            cst = generator::get_constraint_for_access(access_dimension, op0, access_relation, cst, coeff, fct);
-            cst = generator::get_constraint_for_access(access_dimension, op1, access_relation, cst, coeff, fct);
+    if (index.get_expr_type() == e_var) {
+        const std::string &name = index.get_name();
+        auto kind = isl_dim_in;
+        int pos = isl_map_find_dim_by_name(relation, kind, name.c_str());
+        if (pos < 0) {
+            kind = isl_dim_param;
+            pos = isl_map_find_dim_by_name(relation, kind, name.c_str());
         }
-        else if (access_expression.get_op_type() == tiramisu::o_sub)
-        {
-            tiramisu::expr op0 = access_expression.get_operand(0);
-            tiramisu::expr op1 = access_expression.get_operand(1);
-            cst = generator::get_constraint_for_access(access_dimension, op0, access_relation, cst, coeff, fct);
-            cst = generator::get_constraint_for_access(access_dimension, op1, access_relation, cst, -coeff, fct);
+        if (pos < 0) ERROR("Undeclared access parameter " << name, true);
+        auto *old = isl_constraint_get_coefficient_val(cst, kind, pos);
+        return isl_constraint_set_coefficient_val(cst, kind, pos, isl_val_sub(old, coefficient));
+    }
+    if (index.get_expr_type() == e_op) {
+        const auto op = index.get_op_type();
+        if (op == o_add || op == o_sub) {
+            cst = accumulate_access(relation, cst, index.get_operand(0), isl_val_copy(coefficient));
+            return accumulate_access(relation, cst, index.get_operand(1),
+                                     op == o_add ? coefficient : isl_val_neg(coefficient));
         }
-        else if (access_expression.get_op_type() == tiramisu::o_minus)
-        {
-            tiramisu::expr op0 = access_expression.get_operand(0);
-            cst = generator::get_constraint_for_access(access_dimension, op0, access_relation, cst, -coeff, fct);
-        }
-        else if (access_expression.get_op_type() == tiramisu::o_mul)
-        {
-            tiramisu::expr op0 = access_expression.get_operand(0);
-            tiramisu::expr op1 = access_expression.get_operand(1);
-            if (op0.get_expr_type() == tiramisu::e_val)
-            {
-                coeff = coeff * op0.get_int_val();
-                cst = generator::get_constraint_for_access(access_dimension, op1, access_relation, cst, coeff, fct);
-            }
-            else if (op1.get_expr_type() == tiramisu::e_val)
-            {
-                coeff = coeff * op1.get_int_val();
-                cst = generator::get_constraint_for_access(access_dimension, op0, access_relation, cst, coeff, fct);
+        if (op == o_minus)
+            return accumulate_access(relation, cst, index.get_operand(0), isl_val_neg(coefficient));
+        if (op == o_mul) {
+            for (int i = 0; i < 2; ++i) {
+                const auto scalar = index.get_operand(i);
+                if (scalar.get_expr_type() == e_val) {
+                    auto *factor = access_integer(isl_map_get_ctx(relation), scalar);
+                    return accumulate_access(relation, cst, index.get_operand(1-i),
+                                             isl_val_mul(coefficient, factor));
+                }
             }
         }
-        else
-        {
-            ERROR("Currently only Add, Sub, Minus, and Mul operations for accesses are supported for now.", true);
-        }
     }
+    isl_val_free(coefficient);
+    isl_constraint_free(cst);
+    ERROR("Expected an affine subscript with integer coefficients.", true);
+    return nullptr;
+}
 
-    return cst;
+isl_constraint *generator::get_constraint_for_access(int, const tiramisu::expr &access_expression,
+                                                     isl_map *access_relation, isl_constraint *cst,
+                                                     int coeff, const tiramisu::function *)
+{
+    return accumulate_access(access_relation, cst, access_expression,
+                             isl_val_int_from_si(isl_map_get_ctx(access_relation), coeff));
 }
 
 /**
@@ -642,6 +608,8 @@ void generator::traverse_expr_and_extract_accesses(const tiramisu::function *fct
 
         isl_map *access_to_comp = isl_map_universe(isl_map_get_space(access_map));
         isl_map_free(access_map);
+        for (const auto &access : exp.get_access())
+            access_to_comp = declare_access_parameters(access_to_comp, access);
 
         DEBUG(3, tiramisu::str_dump("Transformation map before adding constraints:",
                                     isl_map_to_str(access_to_comp)));
@@ -966,7 +934,7 @@ void generator::get_rhs_accesses(const tiramisu::function *func, const tiramisu:
     DEBUG_FCT_NAME(3);
 }
 
-tiramisu::expr tiramisu_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
+static tiramisu::expr convert_isl_expression(isl_ast_expr *isl_expr, bool schedule_syntax)
 {
     DEBUG_FCT_NAME(10);
     DEBUG_INDENT(4);
@@ -995,20 +963,20 @@ tiramisu::expr tiramisu_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
         std::vector<tiramisu::expr> new_arguments;
 
         isl_ast_expr *expr0 = isl_ast_expr_get_op_arg(isl_expr, 0);
-        op0 = tiramisu_expr_from_isl_ast_expr(expr0);
+        op0 = convert_isl_expression(expr0, schedule_syntax);
         isl_ast_expr_free(expr0);
 
         if (isl_ast_expr_get_op_n_arg(isl_expr) > 1)
         {
             isl_ast_expr *expr1 = isl_ast_expr_get_op_arg(isl_expr, 1);
-            op1 = tiramisu_expr_from_isl_ast_expr(expr1);
+            op1 = convert_isl_expression(expr1, schedule_syntax);
             isl_ast_expr_free(expr1);
         }
 
         if (isl_ast_expr_get_op_n_arg(isl_expr) > 2)
         {
             isl_ast_expr *expr2 = isl_ast_expr_get_op_arg(isl_expr, 2);
-            op2 = tiramisu_expr_from_isl_ast_expr(expr2);
+            op2 = convert_isl_expression(expr2, schedule_syntax);
             isl_ast_expr_free(expr2);
         }
 
@@ -1031,11 +999,22 @@ tiramisu::expr tiramisu_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
                                 0);
                 break;
             case isl_ast_op_max:
-                result = tiramisu::expr(tiramisu::o_max, op0, op1);
-                break;
             case isl_ast_op_min:
-                result = tiramisu::expr(tiramisu::o_min, op0, op1);
+            {
+                // ISL may combine any number of bounds in one min/max.
+                // Preserve all of them when rebuilding a schedule or index.
+                const auto kind = isl_ast_expr_get_op_type(isl_expr) == isl_ast_op_min ?
+                    tiramisu::o_min : tiramisu::o_max;
+                result = tiramisu::expr(kind, op0, op1);
+                const int count = isl_ast_expr_get_op_n_arg(isl_expr);
+                if (count > 2) result = tiramisu::expr(kind, result, op2);
+                for (int i = 3; i < count; ++i) {
+                    auto *arg = isl_ast_expr_get_op_arg(isl_expr, i);
+                    result = tiramisu::expr(kind, result, convert_isl_expression(arg, schedule_syntax));
+                    isl_ast_expr_free(arg);
+                }
                 break;
+            }
             case isl_ast_op_minus:
                 result = tiramisu::expr(tiramisu::o_minus, op0);
                 break;
@@ -1054,8 +1033,14 @@ tiramisu::expr tiramisu_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
             case isl_ast_op_fdiv_q:
             case isl_ast_op_pdiv_q:
                 result = tiramisu::expr(tiramisu::o_div, op0, op1);
-                result = tiramisu::expr(tiramisu::o_floor, result);
-                result = tiramisu::expr(tiramisu::o_cast, tiramisu::global::get_loop_iterator_data_type(), result);
+                // ISL needs an explicit floor when printing affine bounds.
+                // Reconstructed iterators and addresses use Halide integer
+                // division, which already floors for positive divisors.
+                // Calling floor again would round a large quotient via FP32.
+                if (schedule_syntax) {
+                    result = tiramisu::expr(tiramisu::o_floor, result);
+                    result = tiramisu::expr(tiramisu::o_cast, tiramisu::global::get_loop_iterator_data_type(), result);
+                }
                 break;
             case isl_ast_op_zdiv_r:
             case isl_ast_op_pdiv_r:
@@ -1100,6 +1085,11 @@ tiramisu::expr tiramisu_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
     return result;
 }
 
+tiramisu::expr tiramisu_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
+{
+    return convert_isl_expression(isl_expr, true);
+}
+
 /**
  * Traverse the expression idx_expr and replace any occurrence of an iterator
  * (of the original loop) by its transformed form. Returned the transformed
@@ -1129,7 +1119,7 @@ tiramisu::expr replace_original_indices_with_transformed_indices(tiramisu::expr 
         it = iterators_map.find(exp.get_name());
         if (it != iterators_map.end())
             output_expr = tiramisu::expr(o_cast, global::get_loop_iterator_data_type(),
-                                         tiramisu_expr_from_isl_ast_expr(iterators_map[exp.get_name()]));
+                                         convert_isl_expression(iterators_map[exp.get_name()], false));
         else
             output_expr = exp;
     }
@@ -1284,6 +1274,28 @@ std::map<std::string, isl_ast_expr *> generator::compute_iterators_map(tiramisu:
     return iterators_map;
 }
 
+// ISL may emit several AST leaves for one computation. Their inverse
+// schedules and access expressions can differ, even within the same loop.
+// Retain the exact pair for each occurrence instead of relying on traversal
+// order or the last iterator map installed on the computation.
+struct ast_occurrence {
+    computation *stage;
+    std::map<std::string, isl_ast_expr *> iterators;
+    std::vector<isl_ast_expr *> indices;
+    ~ast_occurrence() {
+        for (auto &item : iterators) isl_ast_expr_free(item.second);
+        for (auto *index : indices) isl_ast_expr_free(index);
+    }
+};
+
+static ast_occurrence *occurrence_of(isl_ast_node *node)
+{
+    auto *id = isl_ast_node_get_annotation(node);
+    auto *record = static_cast<ast_occurrence *>(isl_id_get_user(id));
+    isl_id_free(id);
+    return record;
+}
+
 /**
  * Retrieve the access function of the ISL AST leaf node (which represents a
  * computation). Store the access in computation->access.
@@ -1326,8 +1338,11 @@ isl_ast_node *generator::stmt_code_generator(isl_ast_node *node, isl_ast_build *
             isl_map_free(loops);
         }
 
-        // Mark "comp" as the computation associated with this node.
-        isl_id *annotation_id = isl_id_alloc(func->get_isl_ctx(), "", (void *)comp);
+        auto *record = new ast_occurrence{comp, {}, {}};
+        auto *annotation_id = isl_id_alloc(func->get_isl_ctx(), "tiramisu.leaf", record);
+        annotation_id = isl_id_set_free_user(annotation_id, [](void *p) {
+            delete static_cast<ast_occurrence *>(p);
+        });
         node = isl_ast_node_set_annotation(node, annotation_id);
 
         assert((comp != NULL) && "Computation not found!");;
@@ -1378,6 +1393,8 @@ isl_ast_node *generator::stmt_code_generator(isl_ast_node *node, isl_ast_build *
          **/
         std::map<std::string, isl_ast_expr *> iterators_map = generator::compute_iterators_map(comp, build);
         comp->set_iterators_map(iterators_map);
+        for (const auto &item : iterators_map)
+            record->iterators.emplace(item.first, isl_ast_expr_copy(item.second));
 
         if (!accesses.empty())
         {
@@ -1428,7 +1445,9 @@ isl_ast_node *generator::stmt_code_generator(isl_ast_node *node, isl_ast_build *
                 }
             }
 
-            // We want to insert the elements of index_expressions vector one by one in the beginning of comp->get_index_expr()
+            for (auto *index : index_expressions)
+                record->indices.push_back(isl_ast_expr_copy(index));
+            // Retain the original access list for non-Halide backends.
             for (int i = index_expressions.size() - 1; i >= 0; i--)
             {
                 comp->get_index_expr().insert(comp->get_index_expr().begin(), index_expressions[i]);
@@ -1463,20 +1482,36 @@ void print_isl_ast_expr_vector(
     }
 }
 
-// A quotient or remainder may fit in a dimension even when the numerator
-// would overflow an iterator. Widen the entire operand tree before those
-// operations and comparisons. Keep ordinary affine ramps at the declared
-// width so the vectorizer can still recognize contiguous loads and stores.
-static Halide::Expr lower_isl_integer_expr(isl_ast_expr *isl_expr, bool wide_parent)
+// ISL can expand a remainder into a - b * floor(a / b). The numerator,
+// quotient and product must all survive until the final subtraction.
+// Keep ordinary affine ramps at the declared width so vectorization can
+// still recognize contiguous loads and stores.
+static bool wide_isl_arithmetic(isl_ast_expr *expr)
+{
+    if (isl_ast_expr_get_type(expr) == isl_ast_expr_int)
+    {
+        isl_val *v = isl_ast_expr_get_val(expr);
+        const bool wide = isl_val_cmp_si(v, INT32_MIN) < 0 || isl_val_cmp_si(v, INT32_MAX) > 0;
+        isl_val_free(v);
+        return wide;
+    }
+    if (isl_ast_expr_get_type(expr) != isl_ast_expr_op) return false;
+    const auto op = isl_ast_expr_get_op_type(expr);
+    if (op != isl_ast_op_add && op != isl_ast_op_sub &&
+        op != isl_ast_op_mul && op != isl_ast_op_minus) return true;
+    for (int i = 0; i < isl_ast_expr_get_op_n_arg(expr); ++i)
+    {
+        isl_ast_expr *child = isl_ast_expr_get_op_arg(expr, i);
+        const bool wide = wide_isl_arithmetic(child);
+        isl_ast_expr_free(child);
+        if (wide) return true;
+    }
+    return false;
+}
+
+static Halide::Expr lower_isl_integer_expr(isl_ast_expr *isl_expr, bool wide)
 {
     Halide::Expr result;
-    bool wide = wide_parent;
-    if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_op)
-    {
-        const auto op = isl_ast_expr_get_op_type(isl_expr);
-        wide = wide || (op != isl_ast_op_add && op != isl_ast_op_sub &&
-                        op != isl_ast_op_mul && op != isl_ast_op_minus);
-    }
     const auto type = Halide::Int(wide ? 64 : 32);
 
     if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_int)
@@ -1496,8 +1531,9 @@ static Halide::Expr lower_isl_integer_expr(isl_ast_expr *isl_expr, bool wide_par
         isl_id *identifier = isl_ast_expr_get_id(isl_expr);
         std::string name_str(isl_id_get_name(identifier));
         isl_id_free(identifier);
-        result = Halide::Internal::Variable::make(halide_type_from_tiramisu_type(global::get_loop_iterator_data_type()), name_str);
-        result = Halide::cast(type, result);
+        // The lexical binding pass supplies the declared parameter or
+        // iterator type. Never narrow an Int(64) parameter on the way in.
+        result = Halide::Internal::Variable::make(type, name_str);
     }
     else if (isl_ast_expr_get_type(isl_expr) == isl_ast_expr_op)
     {
@@ -1642,14 +1678,16 @@ static Halide::Expr lower_isl_integer_expr(isl_ast_expr *isl_expr, bool wide_par
         ERROR("Translating an unsupported ISL expression in a Halide expression.", 1);
     }
 
-    if (wide && !wide_parent && result.type().is_int())
-        result = Halide::cast(Halide::Int(32), result);
     return result;
 }
 
 Halide::Expr halide_expr_from_isl_ast_expr(isl_ast_expr *isl_expr)
 {
-    return lower_isl_integer_expr(isl_expr, global::get_loop_iterator_data_type() != p_int32);
+    const bool narrow = global::get_loop_iterator_data_type() == p_int32;
+    auto value = lower_isl_integer_expr(isl_expr, !narrow || wide_isl_arithmetic(isl_expr));
+    if (narrow && value.type() == Halide::Int(64))
+        value = Halide::cast(Halide::Int(32), value);
+    return value;
 }
 
 std::vector<std::pair<std::string, Halide::Expr>> let_stmts_vector;
@@ -1659,11 +1697,7 @@ std::vector<tiramisu::computation *> allocate_stmts_vector;
 // This function retrieves that computation.
 tiramisu::computation *get_computation_annotated_in_a_node(isl_ast_node *node)
 {
-    // Retrieve the computation of the node.
-    isl_id *comp_id = isl_ast_node_get_annotation(node);
-    tiramisu::computation *comp = (tiramisu::computation *)isl_id_get_user(comp_id);
-    isl_id_free(comp_id);
-    return comp;
+    return occurrence_of(node)->stage;
 }
 
 Halide::Internal::Stmt tiramisu::generator::make_halide_block(const Halide::Internal::Stmt &first,
@@ -1807,6 +1841,59 @@ bool isl_node_contains_stmt(isl_ast_node *node, const std::string &stmt)
         return found;
     }
     return false;
+}
+
+// Halide's For node requires Int(32) min and extent, even on a 64-bit
+// target. Bind the logical iterator *inside* the loop so its uses, including
+// arithmetic in the user's expression, retain their declared signed width.
+static Halide::Internal::Stmt make_wide_cpu_loop(
+    const std::string &name, Halide::Expr begin, Halide::Expr end, bool inclusive,
+    Halide::Internal::ForType type, Halide::Internal::Stmt body, int32_t fixed_extent)
+{
+    using namespace Halide::Internal;
+    const auto counter = Halide::Int(32);
+    const auto u64 = Halide::UInt(64);
+    const auto api = Halide::DeviceAPI::Host;
+    const auto first = Halide::cast(u64, begin);
+    const auto nonempty = simplify(inclusive ? end >= begin : end > begin);
+    // Unsigned offsets are defined even when a range crosses zero. Work
+    // with the last offset, since the full closed interval has 2^64 points.
+    const auto last = simplify(Halide::cast(u64, end) - first - make_const(u64, inclusive ? 0 : 1));
+    const auto lane = unique_name(name + ".lane");
+    const auto index = Halide::cast(u64, Variable::make(counter, lane));
+    auto inner = [&](Halide::Expr base, Halide::Expr extent) {
+        const auto value = Halide::cast(begin.type(), first + base + index);
+        return For::make(lane, 0, Halide::cast(counter, extent), type, api,
+                         LetStmt::make(name, value, body));
+    };
+    // The tag checks simplify the signed difference before the casts.
+    // For a symbolic B, uint64(B + 3) - uint64(B) may fail to fold even
+    // though the inclusive extent was already proved to be four.
+    if (fixed_extent > 0) return inner(make_zero(u64), fixed_extent);
+    if (const auto *n = last.as<UIntImm>()) {
+        if (n->value < INT32_MAX) {
+            auto loop = inner(make_zero(u64), static_cast<int32_t>(n->value + 1));
+            return is_const_one(nonempty) ? loop : IfThenElse::make(nonempty, loop);
+        }
+    }
+
+    // A dynamic extent may exceed INT32_MAX. Partition the offset into
+    // 4 / 30 / 30 bits. Only add one after bounding each digit. The outer
+    // loops are serial so ordered updates retain their order across chunks.
+    const auto group = unique_name(name + ".group");
+    const auto block = unique_name(name + ".block");
+    const auto group_size = make_const(u64, UINT64_C(1) << 60);
+    const auto block_size = make_const(u64, UINT64_C(1) << 30);
+    const auto a = Halide::cast(u64, Variable::make(counter, group)) * group_size;
+    const auto b = Halide::cast(u64, Variable::make(counter, block)) * block_size;
+    const auto group_last = Halide::min(last - a, group_size - 1);
+    const auto block_last = Halide::min(group_last - b, block_size - 1);
+    auto loop = inner(a + b, block_last + 1);
+    loop = For::make(block, 0, Halide::cast(counter, group_last / block_size + 1),
+                     ForType::Serial, api, loop);
+    loop = For::make(group, 0, Halide::cast(counter, last / group_size + 1),
+                     ForType::Serial, api, loop);
+    return IfThenElse::make(nonempty, loop);
 }
 
 Halide::Internal::Stmt
@@ -2152,7 +2239,12 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                We need to transform the two ISL loop bounds into the Halide
                format.
             */
-            if (isl_ast_expr_get_op_type(cond) == isl_ast_op_lt) {
+            // Keep signed bounds closed until we know the one-past value
+            // and physical extent can both be represented by a Halide For.
+            const bool signed32 = global::get_loop_iterator_data_type() == p_int32;
+            bool wide_loop = global::get_loop_iterator_data_type() == p_int64;
+            bool inclusive = (wide_loop || signed32) && isl_ast_expr_get_op_type(cond) == isl_ast_op_le;
+            if (isl_ast_expr_get_op_type(cond) == isl_ast_op_lt || inclusive) {
                 cond_upper_bound_isl_format = isl_ast_expr_get_op_arg(cond, 1);
             } else if (isl_ast_expr_get_op_type(cond) == isl_ast_op_le) {
                 // Create an expression of "1".
@@ -2186,12 +2278,40 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                                 halide_type_from_tiramisu_type(global::get_loop_iterator_data_type()),
                                 cond_upper_bound_halide_format);
             }
+            if (signed32) {
+                const auto as64 = [](Halide::Expr v) { return Halide::cast(Halide::Int(64), v); };
+                const auto last = as64(cond_upper_bound_halide_format);
+                const auto span = last - as64(init_expr);
+                // ISL usually expresses i < N as i <= N-1. Preserve the
+                // ordinary loop if the signed endpoint is provably safe.
+                using namespace Halide::Internal;
+                const auto *add = cond_upper_bound_halide_format.as<Add>();
+                const auto *sub = cond_upper_bound_halide_format.as<Sub>();
+                const bool below_max = !inclusive ||
+                    (add && is_negative_const(add->b)) || (sub && is_positive_const(sub->b)) ||
+                    can_prove(last < INT32_MAX);
+                const bool extent_fits = is_const_zero(init_expr) || can_prove(init_expr >= 0) ||
+                    can_prove(span <= (INT32_MAX - int(inclusive)));
+                wide_loop = !below_max || !extent_fits;
+                if (!wide_loop && inclusive) {
+                    cond_upper_bound_halide_format = simplify(cond_upper_bound_halide_format + 1);
+                    inclusive = false;
+                }
+            }
             DEBUG(3, tiramisu::str_dump("Upper bound expression: ");
                     std::cout << cond_upper_bound_halide_format);
             Halide::Internal::Stmt halide_body =
                     tiramisu::generator::halide_stmt_from_isl_node(fct, body, level + 1, tagged_stmts, false);
             Halide::Internal::ForType fortype = Halide::Internal::ForType::Serial;
             Halide::DeviceAPI dev_api = Halide::DeviceAPI::Host;
+            int32_t fixed_extent = 0;
+            const auto loop_extent = [&]() {
+                const auto span = signed32 && wide_loop ?
+                    Halide::cast(Halide::Int(64), cond_upper_bound_halide_format) -
+                        Halide::cast(Halide::Int(64), init_expr) :
+                    cond_upper_bound_halide_format - init_expr;
+                return simplify(inclusive ? span + 1 : span);
+            };
 
             // Change the type from Serial to parallel or vector if the
             // current level was marked as such.
@@ -2231,7 +2351,7 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
 
                         // A later interchange can leave a depth-based tag on a different
                         // loop. Never truncate or extend a known extent to fit the tag.
-                        const auto extent = simplify(cond_upper_bound_halide_format - init_expr);
+                        const auto extent = loop_extent();
                         const auto *signed_extent = extent.as<Halide::Internal::IntImm>();
                         const auto *unsigned_extent = extent.as<Halide::Internal::UIntImm>();
                         if ((signed_extent && signed_extent->value != vector_length) ||
@@ -2242,6 +2362,8 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         }
                         if (signed_extent || unsigned_extent) {
                             fortype = Halide::Internal::ForType::Vectorized;
+                            if (wide_loop && signed_extent)
+                                fixed_extent = static_cast<int32_t>(signed_extent->value);
                         } else {
                             std::cerr << "Skipping unproven vector extent " << extent
                                       << " for " << tagged_stmts[tt].first << '\n';
@@ -2319,7 +2441,7 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                                 tiramisu::str_dump(std::to_string(level)));
 
                         const int factor = fct.get_unrolling_factor(tagged_stmts[tt].first, level);
-                        const auto extent = simplify(cond_upper_bound_halide_format - init_expr);
+                        const auto extent = loop_extent();
                         const auto *si = extent.as<Halide::Internal::IntImm>();
                         const auto *ui = extent.as<Halide::Internal::UIntImm>();
                         // A tag is a request on an existing loop, not a new bound.
@@ -2327,8 +2449,9 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         // or a manually supplied mismatch must preserve all writes.
                         const bool matches = (si && si->value > 0 && (!factor || si->value == factor)) ||
                             (ui && ui->value > 0 && (!factor || ui->value == static_cast<uint64_t>(factor)));
-                        if (factor != 1 && matches) {
+                        if (factor != 1 && matches && (!wide_loop || (si && si->value <= INT32_MAX))) {
                             fortype = Halide::Internal::ForType::Unrolled;
+                            if (wide_loop) fixed_extent = static_cast<int32_t>(si->value);
                         } else if (factor != 1) {
                             std::cerr << "Skipping unroll tag on " << tagged_stmts[tt].first
                                       << " at level " << level << ": factor " << factor
@@ -2359,15 +2482,26 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         Halide::Internal::Variable::make(
                                 halide_type_from_tiramisu_type(global::get_loop_iterator_data_type()), "rank");
                 Halide::Expr condition = rank_var >= init_expr;
-                condition = condition && (rank_var < cond_upper_bound_halide_format);
+                condition = condition && (inclusive ? rank_var <= cond_upper_bound_halide_format :
+                                                       rank_var < cond_upper_bound_halide_format);
                 Halide::Internal::Stmt else_s;
                 // We need a reference still to this iterator name, so set it equal to the rank
                 halide_body = Halide::Internal::LetStmt::make(iterator_str, rank_var, halide_body);
                 result = Halide::Internal::IfThenElse::make(condition, halide_body, else_s);
+            } else if (wide_loop && dev_api == Halide::DeviceAPI::Host) {
+                if (signed32 && !fixed_extent) {
+                    auto extent = simplify(cond_upper_bound_halide_format - init_expr + int(inclusive));
+                    const auto *n = extent.as<Halide::Internal::IntImm>();
+                    if (n && n->value > 0 && n->value <= INT32_MAX)
+                        fixed_extent = static_cast<int32_t>(n->value);
+                }
+                result = make_wide_cpu_loop(iterator_str, init_expr, cond_upper_bound_halide_format,
+                                            inclusive, fortype, halide_body, fixed_extent);
             } else {
                 DEBUG(3, tiramisu::str_dump("Creating the for loop."));
-                result = Halide::Internal::For::make(iterator_str, init_expr,
-                                                     cond_upper_bound_halide_format - init_expr,
+                auto extent = cond_upper_bound_halide_format - init_expr;
+                if (inclusive) extent = extent + 1;
+                result = Halide::Internal::For::make(iterator_str, init_expr, extent,
                                                      fortype, dev_api, halide_body);
                 DEBUG(3, tiramisu::str_dump("For loop created."));
                 DEBUG(10, std::cout << result);
@@ -2438,6 +2572,11 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
             tiramisu::computation *comp = get_computation_annotated_in_a_node(node);
             DEBUG(10, tiramisu::str_dump("The computation that corresponds to this node: "); comp->dump());
 
+            auto *record = occurrence_of(node);
+            auto saved_indices = std::move(comp->get_index_expr());
+            auto saved_iterators = comp->get_iterators_map();
+            comp->get_index_expr() = record->indices;
+            comp->set_iterators_map(record->iterators);
             comp->create_halide_assignment();
             result = comp->get_generated_halide_stmt();
 
@@ -2479,6 +2618,8 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                 result = Halide::Internal::IfThenElse::make(predicate, if_s, else_s);
                 DEBUG(10, tiramisu::str_dump("The predicated statement is "); std::cout << result);
             }
+            comp->set_iterators_map(std::move(saved_iterators));
+            comp->get_index_expr() = std::move(saved_indices);
         }
     }
     else if (isl_ast_node_get_type(node) == isl_ast_node_if)
@@ -2577,6 +2718,49 @@ void function::validate_generated_schedule(const Halide::Target &target) const
         ERROR("Ordered stages changed after generating the Halide statement.", true);
     if (target.has_feature(Halide::Target::RVV) && invalid_stmt_axis.second >= 0)
         report_changed_vector_axis(invalid_stmt_axis.first, invalid_stmt_axis.second);
+}
+
+// ISL gives scalar parameters names but no bit widths. Expressions built
+// from the AST initially use the arithmetic type. Resolve their references
+// against the lexical bindings, preserving the types of the original lets
+// and inserting an explicit numeric conversion only at mixed-width uses.
+static Halide::Internal::Stmt bind_isl_parameter_types(const Halide::Internal::Stmt &stmt)
+{
+    using namespace Halide::Internal;
+    class Resolver final : public IRMutator {
+        Scope<Halide::Type> types;
+        Halide::Expr visit(const Variable *v) override {
+            if ((v->type != Halide::Int(32) && v->type != Halide::Int(64)) ||
+                !types.contains(v->name)) return v;
+            const auto type = types.get(v->name);
+            if (type == v->type || !type.is_scalar() || !(type.is_int() || type.is_uint()))
+                return v;
+            return Halide::cast(v->type, Variable::make(type, v->name));
+        }
+        Stmt visit(const LetStmt *op) override {
+            const auto value = mutate(op->value);
+            ScopedBinding<Halide::Type> binding(types, op->name, value.type());
+            const auto body = mutate(op->body);
+            if (value.same_as(op->value) && body.same_as(op->body)) return op;
+            return LetStmt::make(op->name, value, body);
+        }
+        Halide::Expr visit(const Let *op) override {
+            const auto value = mutate(op->value);
+            ScopedBinding<Halide::Type> binding(types, op->name, value.type());
+            const auto body = mutate(op->body);
+            if (value.same_as(op->value) && body.same_as(op->body)) return op;
+            return Let::make(op->name, value, body);
+        }
+        Stmt visit(const For *op) override {
+            const auto start = mutate(op->min);
+            const auto extent = mutate(op->extent);
+            ScopedBinding<Halide::Type> binding(types, op->name, start.type());
+            const auto body = mutate(op->body);
+            if (start.same_as(op->min) && extent.same_as(op->extent) && body.same_as(op->body)) return op;
+            return For::make(op->name, start, extent, op->for_type, op->device_api, body);
+        }
+    };
+    return Resolver().mutate(stmt);
 }
 
 void function::gen_halide_stmt()
@@ -2693,6 +2877,7 @@ void function::gen_halide_stmt()
     }
 
     // Add producer tag
+    stmt = bind_isl_parameter_types(stmt);
     stmt = Halide::Internal::ProducerConsumer::make_produce("", stmt);
 
     this->halide_stmt = stmt;
@@ -2977,7 +3162,7 @@ tiramisu::expr generator::linearize_access(int dims, std::vector<tiramisu::expr>
     for (int i = dims; i >= 1; --i)
     {
         isl_ast_expr *operand = isl_ast_expr_get_op_arg(index_expr, i);
-        tiramisu::expr operand_h = tiramisu_expr_from_isl_ast_expr(operand);
+        tiramisu::expr operand_h = convert_isl_expression(operand, false);
         index = index + operand_h * strides[dims - i];
         isl_ast_expr_free(operand);
     }

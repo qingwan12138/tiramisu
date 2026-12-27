@@ -128,7 +128,11 @@ axis swaps. This conservative check also includes the iteration domain
 and parameter context. Finish specialization and outer loop shifts first.
 Integer-width tags also check their saved coordinates on RVV targets.
 A later split of a strictly inner loop may partition the statement if
-the tagged prefix still matches and the new map is a subset. An unproven vector extent or
+the tagged prefix still matches and the new map is a subset. An outer
+unroll that only partitions an existing tile may retain an inner tag if
+the two domains are disjoint and their coordinate maps reconstruct the
+exact original prefix. A real outer split still moves the tagged axis.
+An unproven vector extent or
 mismatched unroll factor preserves the actual extent and skips the requested
 transformation. Apply interchanges and tiles before final tagging.
 
@@ -163,7 +167,7 @@ reports require a verified device-tree token and exactly 256 bits.
 | Facility | Contract and independent checks |
 | --- | --- |
 | [Frozen legacy suite](coverage/legacy/README.md) | [199 numbered entries](coverage/legacy/cpu-v1.csv), 149 applicable host, RV64GC and separately retargeted X100 tests. Every exclusion has a reason and restoration condition. Legality-only checks are marked separately. |
-| [Large buffers](large/README.md) | 64-bit dense CPU loads and stores with literal, folded and symbolic dimensions. Verify signed offsets, invalid shapes and ISA guards separately. |
+| [CPU lowering and large buffers](large/README.md) | 64-bit dense loads and stores, signed loop iterators, mixed-width parameters, affine offsets, ordered tails and scoped temporaries. Shape limits and ISA guards are checked separately. |
 | [Ordered output chains](ordered-output/README.md) | Independent output cells, FP32 and FP64, with ordered reductions and staged consumers. Verify full vectors, half vectors and scalar tails. |
 | [Operator matrix](coverage/matrix/README.md) | [104 cases](coverage/matrix/cases.csv) per configuration. Host x86-64, RV64GC with V off and VLEN 128, X100 with VLEN 256 and 512. Both scalar and vector paths on an eligible board. |
 | [Checked register planner](planner/README.md) | Installed C++17 template. Static dense 2D FP32, single ordered self-update, bounded affine reads, explicit caller contract, checked partition and conservative fallback. |
