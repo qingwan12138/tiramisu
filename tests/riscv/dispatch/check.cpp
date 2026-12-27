@@ -5,7 +5,8 @@ int hits[3][4]{};
 int total, packed, skipped;
 
 void exercise(int op, Trial t, bool end, int request, unsigned bits) {
-    const auto [m, n, k, layout] = t;
+    const int m = t.m, n = t.n, k = t.k;
+    const Layout layout = t.layout;
     View a(m, k, layout, end), b(k, n, layout, end), z(m, n, layout, end);
     for (int i = 0; i < m; ++i)
         for (int l = 0; l < k; ++l) a.at(i, l) = float((7*i + 5*l + 17) % 19 - 9)/4;
@@ -28,7 +29,7 @@ void exercise(int op, Trial t, bool end, int request, unsigned bits) {
     // All intermediate numerators for these dyadic inputs fit in 24 bits.
     std::vector<float> expected(z.allocation.size, -999.f);
     for (int i = 0; i < m; ++i) for (int j = 0; j < n; ++j)
-        expected[z.index(i, j)] = z.at(i, j) = float(i - 3*j + 1) / 8;
+        expected[z.index(i, j)] = z.at(i, j) = float(i - 3*j + 1) / 8 + 1.f / 32;
     for (int pass = 0; pass < 2; ++pass) {
         // The scaled update consumes the actual previous result. The two
         // overwrite operations must not read their old output, even for K=0.
@@ -40,6 +41,8 @@ void exercise(int op, Trial t, bool end, int request, unsigned bits) {
                 const double x = a.at(i, l), y = b.at(l, j);
                 value += op == 2 ? (x-y)*(x-y) : op == 1 ? x*y*1.5 : x*y;
             }
+            check(float(value) == value && (op != 1 || float(value) != expected[q]),
+                  "inexact or unobservable dynamic update");
             expected[q] = float(value);
         }
         int calls = 0;

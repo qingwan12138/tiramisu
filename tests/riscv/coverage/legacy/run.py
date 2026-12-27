@@ -6,6 +6,7 @@ not exist. Do not import host compiler support into a cross-linked wrapper.
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
@@ -58,6 +59,13 @@ def check_output(row, target, output):
     expected = row["comparisons"] if target == "host" else comparisons(row)
     if output.count(" succeeded.") != expected:
         raise ValueError("missing comparison")
+
+
+def expected_bytes(rows):
+    records = io.StringIO()
+    for row in rows:
+        print(row["id"], row["calls"], comparisons(row), file=records)
+    return records.getvalue().encode("ascii")
 
 
 def check_elf(text):
@@ -177,21 +185,23 @@ def build(work, rows):
                     total += int(record[2] == "PASS")
             print(f"cpu-v1 {target} {total}/{len(rows)}", flush=True)
             failed |= total != len(rows)
-    with (board / "expected.txt").open("w") as f:
-        for row in rows:
-            print(row["id"], row["calls"], comparisons(row), file=f)
+    (board / "expected.txt").write_bytes(expected_bytes(rows))
     shutil.copy2(HERE / "run.sh", board)
     return int(failed)
 
 
 if __name__ == "__main__":
     rows = checked()
+    faults = 0
     for item in rows:
         source = adapt(item)[1]
         if item["id"] in RECHECK:
-            host_test(item["id"], source)
+            faults += len(host_test(item["id"], source)[1])
+    if len(RECHECK) != 22 or faults != 30 or sum(map(comparisons, rows)) != 162:
+        raise ValueError("review the CPU oracle coverage")
+    print("cpu-v1 expected.txt SHA256", hashlib.sha256(expected_bytes(rows)).hexdigest())
     if sys.argv[1:] == ["--check"]:
-        print(f"Validated {len(rows)} frozen test adaptations")
+        print(f"Validated {len(rows)} frozen test adaptations and {faults} missing-write checks")
     elif len(sys.argv) == 2 and Path(sys.argv[1]).is_absolute():
         sys.exit(build(Path(sys.argv[1]), rows))
     else:

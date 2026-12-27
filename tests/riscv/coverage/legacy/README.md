@@ -19,14 +19,42 @@ Only the requested target changes. No compiler headers or shared compiler
 library are needed on the board. The adapter uses Runtime::Buffer, removes
 debug names, retains the original computations, seeds and comparison loops,
 checks returned status and supplies exact extent and element comparisons.
-It preserves both transposed input calls in 85. In 183/184 inputs are filled
-before the adapted smoke call. These two and 191 have compiler legality
-assertions, with no numeric reference. 196 gains an interior / untouched
-border check on the adapted path. The same check also runs on its original
-host object after executing the unmodified driver. That generator directly
-tags a nine-row loop with an unroll factor of three. Using the factor as
-the extent would silently drop six rows. Keep the full loop if the requested
-factor cannot be proven to match its extent.
+It preserves both transposed input calls in 85. In 183 and 184 the generator
+asserts that the schedule is illegal. The adapted drivers initialize the
+input to 2 before their smoke call. These two cases check assertions and AOT
+status only. All other 147 cases have numerical checks on the adapted path.
+
+## Additional checks
+
+The frozen comparison counts describe the original drivers. The derived
+expected.txt contains 149 records, 150 AOT calls and 162 comparisons.
+The --check command also prints its LF-normalized SHA-256. For the 22
+cases below, run the original host driver first, then link its unchanged
+host object to a copy of the stronger driver. Check successful output,
+then test one missing write per affected buffer. Each of these 30 negative
+runs restores a saved element **after** the real AOT call and must fail
+with a comparison mismatch. The host test sources and logs stay in the
+evidence directory. The board drivers contain no injection option.
+
+| Case | Derivation from the numbered generator and original wrapper |
+| --- | --- |
+| 21 | The external function returns byte zero of the first buffer, initialized to 9. S1 writes 9 throughout the second buffer. Check both. |
+| 22 | S0 and S1 are 1. S2 adds three ones. S3 doubles S2 and adds two ones. S4 adds one. Check all five outputs against 1, 1, 3, 8 and 9. |
+| 23, 24 | S1 reads the fixed element S0(0, 1). S2 doubles S0, S3 adds another S0 and S4 adds one. All active dimensions equal 10. The outputs are 1, 1, 2, 3 and 4. |
+| 53 | S2 computes 5 + 5 − 5. S3 computes 5 − 5 + 5 using a fixed S0 access. Verify the two independent outputs. |
+| 55 | UInt8 interpolation between 0 and 1 with weight 5/255 rounds to 0. Preserve that reference and replace the original all-zero destination with a distinct marker. |
+| 56, 58, 59 | Initialize the write-only destination before the clamped blur or the scheduled 15 × 2 / 5 calculation. Use the existing independent result. |
+| 76, 77, 78, 79, 84 | Initialize fully written outputs of the typed variable, inlining and predecessor cases. The original checks for 5, 10, the index formula, the square and 11 remain in place. |
+| 85 | Each matrix product starts at zero in its generator. Initialize O1 and O2 independently after computing the corresponding scalar reference. |
+| 142, 143, 153, 154 | The generators write complete outputs derived from the input through their elementwise or projected block expressions. Keep the original destination values except where they coincide with the corresponding reference. |
+| 155 | C_init resets each cell before the inner product. Keep the original random inputs and reference. Distinguish any preexisting output equal to the result. |
+| 191 | The final schedule passes the generator's legality assertions. Use the original two phases and shared storage, initially all 2. For each interior point in row-major order sum the four neighbors and the current row's column 3. Then add 5 across the interior. Each store converts to UInt8. Check the untouched border too. |
+| 196 | A factor of three is tagged on a nine-row loop. Verify every point from row 1 and column 3 onward equals 7, with the remaining border still 13. The injected omission is on row 8. |
+
+For pure integer outputs the preparation helper picks a marker different
+from the reference at each position. It reads prior values only for
+initialized buffers. In-place updates and intentionally unwritten regions
+retain their original data.
 
 The runner checks both ELF files and runs the cross-linked tests with V
 disabled in QEMU. Every phase has a log. A missing comparison, status error,

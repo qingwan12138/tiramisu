@@ -4,7 +4,7 @@
 #include <tiramisu/riscv_parallel.h>
 #include <chrono>
 #include <fstream>
-#include <iostream>
+#include <iterator>
 #include <memory>
 #include <sys/utsname.h>
 
@@ -46,7 +46,9 @@ struct Work {
         b.allocation.protect();
         for (int i=0; i<m; ++i) for (int j=0; j<n; ++j) {
             const int q = outputs[0]->index(i,j);
-            const float seed = float(i - 3*j + 1)/8;
+            // Scaled products are multiples of 1/32. A seed with an odd
+            // numerator over 32 cannot equal half itself plus their sum.
+            const float seed = float(i - 3*j + 1)/8 + 1.f/32;
             initial[q] = op == 1 ? seed : std::numeric_limits<float>::quiet_NaN();
             double value = op == 1 ? 0.5 * seed : 0;
             for (int l=0; l<k; ++l) {
@@ -55,6 +57,7 @@ struct Work {
             }
             expected[q] = float(value);
             check(expected[q] == value, "inexact timing reference");
+            check(op != 1 || expected[q] != initial[q], "unobservable seeded update");
         }
         for (int r=0; r<5; ++r) {
             auto &opt = options[r];
@@ -70,7 +73,7 @@ struct Work {
     // Reset and compare outside the timer. Each member of the batch has an
     // independent destination, including its own copy of the initial C.
     int64_t batch(int r, int count, bool timing) {
-        const auto [m,n,k,layout] = t;
+        const int m = t.m, n = t.n, k = t.k;
         for (int j=0; j<count; ++j)
             std::copy(initial.begin(), initial.end(), outputs[j]->allocation.data());
         std::array<dynamic_result, calls> actual{};

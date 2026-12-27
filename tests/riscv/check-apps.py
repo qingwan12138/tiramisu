@@ -191,11 +191,12 @@ def check_metadata(commit, modules, evidence, hashes, files):
             inputs = files["dispatch/driver-inputs.txt"].decode().splitlines()
             require(inputs[0] == "Tiramisu " + commit, "wrong dynamic driver revision")
             objects = manifest("\n".join(s for s in inputs if re.match("^[0-9a-f]{64}  ", s)).encode())
-            expected = {"driver.o", "gemm_plain_scalar.o"}
+            expected = {"driver.o", "gemm_plain_scalar.o", "profiles.csv"}
             expected.update(f"dynamic_{op}_{variant}.o" for op in ("product","scaled","distance")
                             for variant in ("scalar","r4g2","r4g4","r6g2"))
             require(objects.keys() == expected, "incomplete dynamic kernels")
-            require(len(files["dispatch/profiles.csv"].splitlines()) == 91, "incomplete dynamic profiles")
+            require(len(files["dispatch/profiles.csv"].splitlines()) == 91 and
+                    objects["profiles.csv"] == hashes["dispatch/profiles.csv"], "wrong dynamic profiles")
             embedded(files, "dispatch/bench_dynamic", commit, hashes["dispatch/driver-inputs.txt"])
         if "selection" in modules:
             require(hashes["selection/shapes.csv"] == SELECT_SHAPES, "changed selection shapes")

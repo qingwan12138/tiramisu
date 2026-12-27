@@ -95,7 +95,9 @@ uses one of 16 independent output buffers with identical initial data.
 This includes descriptor construction, dispatch, any packing and the AOT
 call. One-time preparation, resetting and verifying every destination and
 its padding are outside the timed interval. The seeded operation reads
-its own initial output exactly once per call. The board program checks
+its own initial output exactly once per call. Its odd numerator over 32
+keeps the output distinguishable from the seed at every position.
+The board program checks
 the actual device, pinning and governor. The QEMU checker refuses timing.
 
 Use the driver digest from the trusted build log, verified profiles and

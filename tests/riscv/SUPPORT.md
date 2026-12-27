@@ -98,7 +98,8 @@ bit width, backend, feature set and scheduling width. The RISC-V profile
 accepts only RVV, NoRuntime, LargeBuffers, StrictFloat, Debug, NoAsserts and
 NoBoundsQuery as optional feature flags. Bounds and ABI obligations remain
 with the caller. Do not opt out of checks to get a failing application to
-run. A known stale vector tag is an error. An unproven vector extent or
+run. A known mismatch between loop extent and vector tag width is an
+error. Equal widths do not establish axis identity. An unproven vector extent or
 mismatched unroll factor preserves the actual extent and skips the requested
 transformation. Apply interchanges and tiles before final tagging.
 

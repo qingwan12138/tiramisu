@@ -160,18 +160,25 @@ def load(path):
     return path.read_text(encoding="ascii")
 
 
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"repeated {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--check-profiles", type=Path)
-    parser.add_argument("--profiles", type=Path, default=HERE/"profiles.csv")
-    parser.add_argument("--commit")
-    parser.add_argument("--driver-sha256")
-    parser.add_argument("--cpu", type=int)
+    parser.add_argument("--check-profiles", type=Path, action=Once)
+    parser.add_argument("--profiles", type=Path, action=Once)
+    parser.add_argument("--commit", action=Once)
+    parser.add_argument("--driver-sha256", action=Once)
+    parser.add_argument("--cpu", type=int, action=Once)
     parser.add_argument("--pair", nargs=2, type=Path, action="append", metavar=("CSV","LOG"))
     args = parser.parse_args()
     if args.self_test or args.check_profiles:
-        if args.pair or args.commit or args.driver_sha256 or args.cpu is not None or (
+        if args.pair or args.profiles or args.commit is not None or args.driver_sha256 is not None or args.cpu is not None or (
                 args.check_profiles and args.self_test):
             parser.error("use one mode")
         if args.self_test:
@@ -182,7 +189,7 @@ def main():
             re.fullmatch("[0-9a-f]{64}", args.driver_sha256 or "") and
             args.cpu is not None and 0 <= args.cpu < 1024 and len(args.pair or []) >= 3,
             "supply build identity, CPU and at least three CSV/log pairs")
-    profiles = check_profiles(load(args.profiles))
+    profiles = check_profiles(load(args.profiles or HERE/"profiles.csv"))
     runs = [read(load(path),load(errors),profiles,args.commit,args.driver_sha256,args.cpu)
             for path,errors in args.pair]
     rows = list(aggregate(runs,profiles))

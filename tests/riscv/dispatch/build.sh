@@ -75,6 +75,14 @@ sha=$(git -C "$root" rev-parse HEAD)
 rvflags=("${flags[@]}" -march=rv64gc -mabi=lp64d -static)
 "$rv" "${rvflags[@]}" -DDYNAMIC_VALIDATE_ONLY "$src/measure.cpp" "${objects[@]}" "$runtime" \
     "${libs[@]}" -o check_cost
+cpu=rv64,v=true,vext_spec=v1.0,elen=64
+for bits in 256 512; do
+    "$qemu" -cpu "$cpu,vlen=$bits" ./check_cost > "cost-$bits.csv"
+done
+cmp cost-256.csv cost-512.csv
+cp cost-256.csv board/profiles.csv
+python3 -I "$src/report-dynamic.py" --self-test
+python3 -I "$src/report-dynamic.py" --check-profiles board/profiles.csv
 "$rv" "${rvflags[@]}" -DDYNAMIC_SHA=\"$sha\" -c "$src/measure.cpp" -o driver.o
 {
     echo "Tiramisu $sha"
@@ -82,6 +90,7 @@ rvflags=("${flags[@]}" -march=rv64gc -mabi=lp64d -static)
     riscv64-linux-gnu-ld --version
     sha256sum driver.o "${objects[@]}"
     (cd "$(dirname "$runtime")"; sha256sum gemm_plain_scalar.o)
+    (cd board; sha256sum profiles.csv)
 } > board/driver-inputs.txt
 digest=$(sha256sum board/driver-inputs.txt | cut -d' ' -f1)
 printf 'extern "C" const char dynamic_inputs[] = "%s";\n' "$digest" > identity.cpp
@@ -99,17 +108,9 @@ expect() {
     "$@" || rc=$?
     [[ $rc == "$expected" ]]
 }
-cpu=rv64,v=true,vext_spec=v1.0,elen=64
 expect 77 "$qemu" -cpu rv64,v=false ./check_cost
 expect 77 "$qemu" -cpu "$cpu,vlen=128" ./check_cost
 expect 2 "$qemu" -cpu "$cpu,vlen=256" ./check_cost --measure
 expect 77 "$qemu" -cpu rv64,v=false board/bench_dynamic
-for bits in 256 512; do
-    "$qemu" -cpu "$cpu,vlen=$bits" ./check_cost > "cost-$bits.csv"
-done
-cmp cost-256.csv cost-512.csv
-cp cost-256.csv board/profiles.csv
-python3 -I "$src/report-dynamic.py" --self-test
-python3 -I "$src/report-dynamic.py" --check-profiles board/profiles.csv
 cp check_dynamic "$src"/{README.md,report-dynamic.py} board/
 echo "PASS: dynamic-cost-v1 profiles SHA256 $(sha256sum board/profiles.csv | cut -d' ' -f1) driver $digest"
